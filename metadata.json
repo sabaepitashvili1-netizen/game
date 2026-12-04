@@ -1,6 +1,6 @@
 {
   "name": "Earth Voyage Travel Agency",
-  "description": "An interactive 3D tropical sunset travel agency experience for Earth Voyage in Georgian.",
+  "description": "An interactive 3D tropical sunset travel agency experience for Earth Voyage.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

@@ -1,4 +1,13 @@
-import { VOICE_LINES, matchVoiceLine, type VoiceLineSpec } from './voiceLines';
+import {
+  ALL_VOICE_IDS,
+  PRIORITY_VOICE_IDS,
+  USE_GEMINI_TTS_FOR_DYNAMIC as DEFAULT_USE_GEMINI_TTS_FOR_DYNAMIC,
+  VOICE_BASE_URL as DEFAULT_VOICE_BASE_URL,
+  VOICE_MANIFEST as DEFAULT_VOICE_MANIFEST,
+  type VoiceCharacterId,
+  type VoiceLineId,
+  type VoiceManifestEntry,
+} from './voiceLines';
 
 export interface AudioVolumes {
   master: number;
@@ -13,6 +22,40 @@ export interface AudioSourceBinding {
   globe?: any;
   playerRoot?: any;
   journalPos?: { x: number; y: number; z: number };
+}
+
+export interface VoicePlaybackCallbacks {
+  onStart?: () => void;
+  onEnd?: () => void;
+}
+
+export interface VoiceDiagnosticEntry {
+  id: string;
+  character: VoiceCharacterId | 'unknown';
+  url: string;
+  requestedAt: string;
+  httpStatus: string;
+  contentType: string;
+  decodeResult: string;
+  playbackMethod: string;
+  contextState: string;
+  ok: boolean;
+}
+
+export interface VoiceDiagnosticsSnapshot {
+  rawVoiceBaseUrl: string;
+  containsPlaceholder: boolean;
+  missingTrailingSlash: boolean;
+  contextState: string;
+  muted: boolean;
+  masterVolume: number;
+  entries: VoiceDiagnosticEntry[];
+}
+
+interface ActiveHtmlVoiceState {
+  audio: HTMLAudioElement;
+  routedViaWebAudio: boolean;
+  mediaSource: MediaElementAudioSourceNode | null;
 }
 
 interface PooledSpatialEmitter {
@@ -48,16 +91,27 @@ export class AudioManager {
   private muted = true;
   private userExplicitlyMuted = false;
   private volumes: AudioVolumes = {
-    master: 0.85,
+    master: 0.8,
     music: 0.45,
     sfx: 0.82,
     voice: 0.95,
   };
 
   private buffers = new Map<string, AudioBuffer>();
+
+  // Hosted MP3 + Dynamic Gemini TTS voice state
+  private rawVoiceBaseUrl = DEFAULT_VOICE_BASE_URL;
+  private voiceBaseUrl = DEFAULT_VOICE_BASE_URL;
+  private useGeminiTtsForDynamic = DEFAULT_USE_GEMINI_TTS_FOR_DYNAMIC;
+  private voiceManifest: Record<string, VoiceManifestEntry> = { ...DEFAULT_VOICE_MANIFEST };
   private voiceBufferCache = new Map<string, AudioBuffer>();
-  private availableVoiceFiles = new Set<string>();
-  private manifestFetched = false;
+  private voiceFetchPromises = new Map<string, Promise<AudioBuffer | null>>();
+  private failedVoiceIds = new Set<string>();
+  private fallbackVoiceTargets = new Map<string, { url: string; allowCorsRouting: boolean }>();
+  private voiceDiagnostics: VoiceDiagnosticEntry[] = [];
+  private voiceDiagnosticById = new Map<string, VoiceDiagnosticEntry>();
+  private preloadingStarted = false;
+  private unconfiguredLogged = false;
 
   private spatialPool: PooledSpatialEmitter[] = [];
   private uiPool: PooledUiEmitter[] = [];
@@ -69,26 +123,48 @@ export class AudioManager {
     baseVolume: number;
   }> = [];
 
-  private npcVoiceEmitters: Record<'guide' | 'consultant', any> = {
+  private npcVoiceEmitters: Record<VoiceCharacterId, any> = {
+    guide: null,
+    consultant: null,
+  };
+  private activeHtmlVoice: Record<VoiceCharacterId, ActiveHtmlVoiceState | null> = {
     guide: null,
     consultant: null,
   };
   private voiceAnalyser: AnalyserNode | null = null;
   private voiceAnalyserData: Uint8Array<ArrayBuffer> | null = null;
-  private activeVoiceCharacter: 'guide' | 'consultant' | null = null;
-  private activeVoiceUtterance: SpeechSynthesisUtterance | null = null;
-  private activeVoiceSourceActive = false;
-  private voiceRequestId = 0;
-  private dynamicVoiceUnavailable = false;
+  private playingChars: Record<VoiceCharacterId, boolean> = {
+    guide: false,
+    consultant: false,
+  };
+  private voiceRequestIds: Record<VoiceCharacterId, number> = {
+    guide: 0,
+    consultant: 0,
+  };
+  private playbackTokens: Record<VoiceCharacterId, number> = {
+    guide: 0,
+    consultant: 0,
+  };
+  private onEndedCallbacks: Record<VoiceCharacterId, (() => void) | null> = {
+    guide: null,
+    consultant: null,
+  };
+  private smoothedLipAmp: Record<VoiceCharacterId, number> = {
+    guide: 0,
+    consultant: 0,
+  };
 
-  private lastStepPhaseCycle = 0;
   private lastBumpTime = 0;
   private lastTypeTickTime = 0;
   private lastNearTarget: string | null = null;
   private lastGlobeSpinTime = 0;
   private currentMusicDuck = 1.0;
+  private activeBrowserSpeechToken = 0;
+  private isBrowserSpeechSpeaking = false;
+  private browserSpeechChar: VoiceCharacterId | 'traveler' | null = null;
 
   private onSettingsChangedCallbacks = new Set<() => void>();
+  private onDiagnosticsChangedCallbacks = new Set<() => void>();
 
   public isInitialized(): boolean {
     return this.initialized;
@@ -102,9 +178,18 @@ export class AudioManager {
     return { ...this.volumes };
   }
 
+  public getContextState(): string {
+    return this.ctx?.state ?? 'not_started';
+  }
+
   public onChange(cb: () => void): () => void {
     this.onSettingsChangedCallbacks.add(cb);
     return () => this.onSettingsChangedCallbacks.delete(cb);
+  }
+
+  public onDiagnosticsChange(cb: () => void): () => void {
+    this.onDiagnosticsChangedCallbacks.add(cb);
+    return () => this.onDiagnosticsChangedCallbacks.delete(cb);
   }
 
   private emitChange(): void {
@@ -115,6 +200,69 @@ export class AudioManager {
         // Ignore callback errors
       }
     });
+    this.emitDiagnostics();
+  }
+
+  private emitDiagnostics(): void {
+    this.onDiagnosticsChangedCallbacks.forEach((cb) => {
+      try {
+        cb();
+      } catch {
+        // Ignore callback errors
+      }
+    });
+  }
+
+  public getVoiceDiagnosticsSnapshot(): VoiceDiagnosticsSnapshot {
+    const raw = this.rawVoiceBaseUrl || '';
+    return {
+      rawVoiceBaseUrl: raw,
+      containsPlaceholder: raw.includes('PASTE_BASE_URL_HERE'),
+      missingTrailingSlash: !raw.endsWith('/'),
+      contextState: this.ctx?.state ?? 'not_started',
+      muted: this.muted,
+      masterVolume: this.volumes.master,
+      entries: this.voiceDiagnostics.map((e) => ({ ...e })),
+    };
+  }
+
+  public configureVoices(opts: {
+    baseUrl?: string;
+    useGeminiTtsForDynamic?: boolean;
+    manifest?: Record<string, VoiceManifestEntry>;
+  }): void {
+    if (typeof opts.baseUrl === 'string') {
+      const candidate = opts.baseUrl.trim();
+      if (
+        candidate !== 'PASTE_BASE_URL_HERE/' ||
+        DEFAULT_VOICE_BASE_URL === 'PASTE_BASE_URL_HERE/'
+      ) {
+        this.rawVoiceBaseUrl = candidate;
+        this.voiceBaseUrl = candidate;
+        this.failedVoiceIds.clear();
+        this.fallbackVoiceTargets.clear();
+        this.unconfiguredLogged = false;
+        console.log('[Earth Voyage Voice] Configured VOICE_BASE_URL:', this.rawVoiceBaseUrl);
+        if (this.rawVoiceBaseUrl.includes('PASTE_BASE_URL_HERE')) {
+          console.error('[Earth Voyage Voice] Warning: VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE":', this.rawVoiceBaseUrl);
+        }
+        if (!this.rawVoiceBaseUrl.endsWith('/')) {
+          console.error('[Earth Voyage Voice] Warning: VOICE_BASE_URL does not end with "/":', this.rawVoiceBaseUrl);
+        }
+      }
+    }
+    if (typeof opts.useGeminiTtsForDynamic === 'boolean') {
+      this.useGeminiTtsForDynamic = opts.useGeminiTtsForDynamic;
+    }
+    if (opts.manifest) {
+      this.voiceManifest = { ...opts.manifest };
+    }
+    this.emitDiagnostics();
+  }
+
+  public isVoiceBaseUrlConfigured(): boolean {
+    const url = (this.rawVoiceBaseUrl || '').trim();
+    return Boolean(url && !url.includes('PASTE_BASE_URL_HERE'));
   }
 
   public bindSceneObjects(
@@ -127,24 +275,28 @@ export class AudioManager {
     this.scene = scene;
     this.camera = camera;
     this.bindings = bindings;
-    void this.fetchVoicesManifest();
   }
 
-  private async fetchVoicesManifest(): Promise<void> {
-    if (this.manifestFetched) return;
-    this.manifestFetched = true;
-    try {
-      const res = await fetch('/api/audio/voices-manifest');
-      if (!res.ok) return;
-      const data = await res.json();
-      if (Array.isArray(data?.files)) {
-        data.files.forEach((f: unknown) => {
-          if (typeof f === 'string' && f) this.availableVoiceFiles.add(f);
-        });
-      }
-    } catch {
-      // Optional local Qwen3-TTS voice files not scanned
+  public async ensureAudioContextRunning(source = 'gesture', waitMs = 250): Promise<boolean> {
+    if (!this.initialized && this.THREE && this.scene && this.camera) {
+      this.initAudioGraph();
     }
+    const ctx = this.ctx;
+    if (!ctx) return false;
+    if (ctx.state === 'running') return true;
+
+    console.log(`[Earth Voyage Audio] Resuming AudioContext (${source}), current state: ${ctx.state}`);
+    try {
+      await Promise.race([
+        ctx.resume(),
+        new Promise<void>((resolve) => setTimeout(resolve, waitMs)),
+      ]);
+      console.log(`[Earth Voyage Audio] AudioContext state after resume (${source}): ${ctx.state}`);
+    } catch (err) {
+      console.error(`[Earth Voyage Audio] AudioContext.resume() failed (${source}):`, err);
+    }
+    this.emitDiagnostics();
+    return (ctx.state as string) === 'running';
   }
 
   /**
@@ -157,13 +309,24 @@ export class AudioManager {
       this.initAudioGraph();
     }
 
-    if (this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+    if (this.ctx) {
+      console.log(`[Earth Voyage Audio] unlockAndStart(forceEnable=${forceEnable}) AudioContext state: ${this.ctx.state}`);
+      if (this.ctx.state !== 'running') {
+        void this.ctx.resume()
+          .then(() => {
+            console.log('[Earth Voyage Audio] AudioContext resumed -> state:', this.ctx?.state);
+            this.emitDiagnostics();
+          })
+          .catch((err) => {
+            console.error('[Earth Voyage Audio] AudioContext.resume() rejected on unlockAndStart:', err);
+          });
+      }
     }
 
     if (forceEnable && !this.userExplicitlyMuted) {
       this.setMuted(false, false);
     }
+    this.emitDiagnostics();
     return this.initialized;
   }
 
@@ -174,12 +337,15 @@ export class AudioManager {
     if (!mute && !this.initialized) {
       this.initAudioGraph();
     }
-    if (!mute && this.ctx && this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
+    if (!mute && this.ctx && this.ctx.state !== 'running') {
+      void this.ctx.resume()
+        .then(() => this.emitDiagnostics())
+        .catch((err) => console.error('[Earth Voyage Audio] Failed to resume AudioContext on unmute:', err));
     }
     this.muted = mute;
     if (mute) {
       this.stopVoice();
+      this.stopBrowserSpeech();
     }
     this.applyGainValues();
     this.emitChange();
@@ -205,26 +371,46 @@ export class AudioManager {
   }
 
   private applyGainValues(): void {
-    if (!this.ctx || !this.masterGain || !this.musicGain || !this.sfxGain || !this.voiceGain) {
-      return;
+    if (this.ctx && this.masterGain && this.musicGain && this.sfxGain && this.voiceGain) {
+      const now = this.ctx.currentTime;
+      const masterTarget = this.muted ? 0 : this.volumes.master;
+      this.masterGain.gain.setTargetAtTime(masterTarget, now, 0.025);
+      this.musicGain.gain.setTargetAtTime(this.volumes.music * this.currentMusicDuck, now, 0.06);
+      this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, now, 0.025);
+      this.voiceGain.gain.setTargetAtTime(this.volumes.voice, now, 0.025);
     }
-    const now = this.ctx.currentTime;
-    const masterTarget = this.muted ? 0 : this.volumes.master;
-    this.masterGain.gain.setTargetAtTime(masterTarget, now, 0.03);
-    this.musicGain.gain.setTargetAtTime(this.volumes.music * this.currentMusicDuck, now, 0.06);
-    this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, now, 0.03);
-    this.voiceGain.gain.setTargetAtTime(this.volumes.voice, now, 0.03);
+
+    // Sync active HTMLAudioElement fallbacks (direct volume when CORS prevents MediaElementSource routing)
+    (['guide', 'consultant'] as VoiceCharacterId[]).forEach((charId) => {
+      const active = this.activeHtmlVoice[charId];
+      if (!active) return;
+      if (active.routedViaWebAudio) {
+        active.audio.volume = 1.0;
+      } else {
+        active.audio.volume = this.muted
+          ? 0
+          : Math.max(0, Math.min(1, this.volumes.master * this.volumes.voice));
+      }
+    });
   }
 
   private initAudioGraph(): void {
     if (this.initialized || !this.THREE || !this.scene || !this.camera) return;
     const THREE = this.THREE;
 
+    if (!this.camera.parent && this.scene) {
+      this.scene.add(this.camera);
+    }
     const listener = new THREE.AudioListener();
     this.camera.add(listener);
     this.listener = listener;
     const ctx: AudioContext = listener.context;
     this.ctx = ctx;
+    console.log('[Earth Voyage Audio] Created shared AudioContext, initial state:', ctx.state);
+    ctx.onstatechange = () => {
+      console.log('[Earth Voyage Audio] AudioContext state changed ->', ctx.state);
+      this.emitDiagnostics();
+    };
 
     // Master Limiter/Compressor -> Three.js AudioListener input
     const compressor = ctx.createDynamicsCompressor();
@@ -278,10 +464,10 @@ export class AudioManager {
       this.reverbSendGain = null;
     }
 
-    // Voice amplitude analyser for real-time lip-sync when playing Qwen3-TTS audio
+    // Voice amplitude analyser for real-time lip-sync
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 256;
-    analyser.smoothingTimeConstant = 0.65;
+    analyser.smoothingTimeConstant = 0.68;
     this.voiceAnalyser = analyser;
     this.voiceAnalyserData = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
 
@@ -424,7 +610,7 @@ export class AudioManager {
   }
 
   private initNpcVoiceEmitters(THREE: any, listener: any): void {
-    const attachHead = (headObj: any, charId: 'guide' | 'consultant') => {
+    const attachHead = (headObj: any, charId: VoiceCharacterId) => {
       if (!headObj) return;
       const emitter = new THREE.PositionalAudio(listener);
       this.configurePositional(emitter, 1.85, 1.25, 12);
@@ -438,12 +624,6 @@ export class AudioManager {
           // Safe guard
         }
       }
-      emitter.onEnded = () => {
-        if (this.activeVoiceCharacter === charId) {
-          this.activeVoiceSourceActive = false;
-          this.activeVoiceCharacter = null;
-        }
-      };
       this.npcVoiceEmitters[charId] = emitter;
     };
 
@@ -459,7 +639,6 @@ export class AudioManager {
     if (this.spatialPool.length === 0) return null;
     let free = this.spatialPool.find((s) => !s.busy);
     if (!free) {
-      // Steal oldest playing slot cleanly
       free = this.spatialPool.reduce((a, b) => (a.startedAt < b.startedAt ? a : b));
       if (free.audio.isPlaying) {
         try {
@@ -565,6 +744,19 @@ export class AudioManager {
   }
 
   public playFootstep(pos: { x: number; y: number; z: number }, isLeft: boolean): void {
+    this.playFirstPersonFootstep(pos, false, isLeft);
+  }
+
+  /**
+   * Triggers a single wooden-floor footstep synced strictly to head-bob half-cycles.
+   * Uses subtle random pitch/volume and scales up cleanly when sprinting.
+   */
+  public playFirstPersonFootstep(
+    pos: { x: number; y: number; z: number },
+    isSprinting: boolean,
+    isLeft: boolean
+  ): void {
+    if (!this.initialized || this.muted) return;
     const onRug =
       pos.x >= -4.25 && pos.x <= -1.55 && pos.z >= -1.65 && pos.z <= 1.45;
     const onWelcomeMat =
@@ -573,12 +765,32 @@ export class AudioManager {
     const variants = isSoft ? 3 : 4;
     const idx = Math.floor(Math.random() * variants);
     const key = isSoft ? `step_rug_${idx}` : `step_wood_${idx}`;
-    const rate = (isLeft ? 0.96 : 1.04) + (Math.random() - 0.5) * 0.06;
+    const randPitch = (Math.random() - 0.5) * 0.09;
+    const randVol = 0.88 + Math.random() * 0.24;
+    const rate = (isLeft ? 0.96 : 1.04) + (isSprinting ? 0.05 : 0) + randPitch;
+    const baseVol = isSoft ? 0.34 : 0.44;
+    const sprintScale = isSprinting ? 1.42 : 1.0;
     this.playSpatial(
       key,
-      this.bindings.playerRoot || { x: pos.x, y: 0.08, z: pos.z },
-      { volume: isSoft ? 0.36 : 0.44, playbackRate: rate, refDist: 1.5 }
+      { x: pos.x + (isLeft ? -0.14 : 0.14), y: 0.08, z: pos.z },
+      { volume: Math.min(0.88, baseVol * sprintScale * randVol), playbackRate: rate, refDist: 1.5 }
     );
+  }
+
+  public playCoffeeBrew(pos?: { x: number; y: number; z: number }): void {
+    this.playSpatial('coffee_brew', pos || { x: 4.35, y: 1.15, z: -0.35 }, { volume: 0.64, refDist: 1.8 });
+  }
+
+  public playGateUnlock(pos?: { x: number; y: number; z: number }): void {
+    this.playSpatial('gate_unlock', pos || { x: -2.65, y: 1.5, z: -3.85 }, { volume: 0.72, refDist: 2.2 });
+  }
+
+  public playTvSwitch(pos?: { x: number; y: number; z: number }): void {
+    this.playSpatial('tv_switch', pos || { x: -3.75, y: 2.38, z: -4.4 }, { volume: 0.54, refDist: 2.0 });
+  }
+
+  public playFinaleChime(): void {
+    this.playUi('finale_chime', { volume: 0.68 });
   }
 
   public playGlobeSpin(): void {
@@ -597,13 +809,22 @@ export class AudioManager {
     this.playSpatial('dialogue_open', head || { x: 0, y: 1.4, z: 0 }, { volume: 0.58 });
   }
 
-  public playDialogueClose(): void {
-    this.stopVoice();
+  public playDialogueClose(keepVoice = false): void {
+    if (!keepVoice) {
+      this.stopVoice();
+    }
     this.playUi('dialogue_close', { volume: 0.45 });
   }
 
-  public playTypeTick(characterId: 'guide' | 'consultant'): void {
-    if (!this.initialized || this.muted || this.activeVoiceSourceActive) return;
+  public playTypeTick(characterId: VoiceCharacterId): void {
+    if (
+      !this.initialized ||
+      this.muted ||
+      this.playingChars.guide ||
+      this.playingChars.consultant
+    ) {
+      return;
+    }
     const now = performance.now();
     if (now - this.lastTypeTickTime < 72) return;
     this.lastTypeTickTime = now;
@@ -704,202 +925,741 @@ export class AudioManager {
   }
 
   // =========================================================================
-  // QWEN3-TTS 3D SPATIAL VOICE PLAYBACK + REAL-TIME LIP-SYNC AMPLITUDE
+  // HOSTED MP3 VOICE SYSTEM + OPTIONAL GEMINI TTS FOR DYNAMIC REPLIES
   // =========================================================================
 
-  public async playVoice(characterId: 'guide' | 'consultant', text: string): Promise<void> {
-    this.stopVoice();
-    if (!this.initialized || this.muted) return;
-    const reqId = ++this.voiceRequestId;
-
-    // 1. Prefer pre-generated Qwen3-TTS audio files from public/audio/voices/
-    const spec = matchVoiceLine(characterId, text);
-    if (spec) {
-      const stem = spec.filename.replace(/\.[^.]+$/, '');
-      for (const ext of ['.wav', '.mp3', '.ogg', '.m4a', '.webm']) {
-        const candidate = `${stem}${ext}`;
-        if (this.availableVoiceFiles.has(candidate)) {
-          const ok = await this.playAudioUrl3D(
-            characterId,
-            `/audio/voices/${encodeURIComponent(candidate)}`,
-            reqId
-          );
-          if (ok || reqId !== this.voiceRequestId) return;
-        }
-      }
-    }
-
-    // 2. Live Qwen3-TTS fallback for dynamic AI replies or uncached lines (when quota/token available)
-    if (!this.dynamicVoiceUnavailable) {
-      const ok = await this.tryServerQwenTts3D(characterId, text, reqId);
-      if (ok || reqId !== this.voiceRequestId) return;
-    }
-
-    // 3. Local browser SpeechSynthesis fallback (if Georgian voice installed on OS)
-    if (reqId === this.voiceRequestId) {
-      this.trySpeechSynthesisFallback(characterId, text);
-    }
+  private getVoiceFileUrl(id: string): string {
+    return `${this.rawVoiceBaseUrl}${encodeURIComponent(id)}.mp3`;
   }
 
-  private async playAudioUrl3D(
-    characterId: 'guide' | 'consultant',
-    url: string,
-    reqId: number
-  ): Promise<boolean> {
-    if (!this.ctx || this.muted || reqId !== this.voiceRequestId) return false;
-    const emitter = this.npcVoiceEmitters[characterId];
-    if (!emitter) return false;
+  private upsertVoiceDiagnostic(entry: VoiceDiagnosticEntry): VoiceDiagnosticEntry {
+    const existing = this.voiceDiagnosticById.get(entry.id);
+    if (existing) {
+      Object.assign(existing, entry);
+      this.emitDiagnostics();
+      return existing;
+    }
+    this.voiceDiagnosticById.set(entry.id, entry);
+    this.voiceDiagnostics.push(entry);
+    this.emitDiagnostics();
+    return entry;
+  }
 
-    let buf = this.voiceBufferCache.get(url);
-    if (!buf) {
+  private decodeAudioBufferCompat(
+    ctx: AudioContext,
+    arrayBuffer: ArrayBuffer
+  ): Promise<AudioBuffer> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      const onSuccess = (buffer: AudioBuffer) => {
+        if (settled) return;
+        settled = true;
+        resolve(buffer);
+      };
+      const onError = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        reject(
+          err instanceof Error
+            ? err
+            : new Error(typeof err === 'string' && err ? err : 'decodeAudioData failed')
+        );
+      };
       try {
-        const res = await fetch(url);
-        if (!res.ok) return false;
-        const arr = await res.arrayBuffer();
-        if (reqId !== this.voiceRequestId) return false;
-        buf = await this.ctx.decodeAudioData(arr);
-        this.voiceBufferCache.set(url, buf);
-      } catch {
-        return false;
+        const copy = arrayBuffer.slice(0);
+        const maybePromise = ctx.decodeAudioData(copy, onSuccess, onError);
+        if (maybePromise && typeof (maybePromise as Promise<AudioBuffer>).then === 'function') {
+          (maybePromise as Promise<AudioBuffer>).then(onSuccess, onError);
+        }
+      } catch (err) {
+        onError(err);
       }
-    }
-
-    return this.playDecodedVoiceBuffer3D(characterId, buf, reqId);
+    });
   }
 
-  private async tryServerQwenTts3D(
-    characterId: 'guide' | 'consultant',
-    text: string,
-    reqId: number
-  ): Promise<boolean> {
-    if (!this.ctx || this.muted || reqId !== this.voiceRequestId) return false;
-    const cleanText = text.replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').trim();
-    if (!cleanText) return false;
+  private async fetchAndDecodeVoiceLine(id: string): Promise<AudioBuffer | null> {
+    const entry = this.voiceManifest[id];
+    const character: VoiceCharacterId | 'unknown' = entry?.character ?? 'unknown';
+    const url = this.getVoiceFileUrl(id);
+    const nowTime = new Date().toLocaleTimeString();
 
-    const cacheKey = `qwen:${characterId}:${cleanText}`;
-    let buf = this.voiceBufferCache.get(cacheKey);
-    if (!buf) {
-      try {
-        const res = await fetch('/api/audio/qwen-tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ characterId, text: cleanText }),
-        });
-        if (!res.ok) return false;
-        const ctype = res.headers.get('content-type') || '';
-        if (!ctype.includes('audio/')) {
-          const info = await res.json().catch(() => null);
-          if (info?.reason === 'quota_exceeded' || info?.reason === 'quota_cooldown') {
-            this.dynamicVoiceUnavailable = true;
-          }
-          return false;
-        }
-        const arr = await res.arrayBuffer();
-        if (reqId !== this.voiceRequestId) return false;
-        buf = await this.ctx.decodeAudioData(arr);
-        this.voiceBufferCache.set(cacheKey, buf);
-      } catch {
-        return false;
-      }
-    }
-
-    return this.playDecodedVoiceBuffer3D(characterId, buf, reqId);
-  }
-
-  private playDecodedVoiceBuffer3D(
-    characterId: 'guide' | 'consultant',
-    buf: AudioBuffer,
-    reqId: number
-  ): boolean {
-    if (this.muted || reqId !== this.voiceRequestId) return false;
-    const emitter = this.npcVoiceEmitters[characterId];
-    if (!emitter) return false;
-    try {
-      // Prevent any overlapping dialogue voices across all NPCs
-      (['guide', 'consultant'] as const).forEach((id) => {
-        const other = this.npcVoiceEmitters[id];
-        if (other && other.isPlaying) {
-          try {
-            other.stop();
-          } catch {}
-        }
+    if (!this.isVoiceBaseUrlConfigured()) {
+      const diag = this.upsertVoiceDiagnostic({
+        id,
+        character,
+        url,
+        requestedAt: nowTime,
+        httpStatus: 'Not fetched',
+        contentType: '—',
+        decodeResult: 'Error: VOICE_BASE_URL contains "PASTE_BASE_URL_HERE"',
+        playbackMethod: 'none',
+        contextState: this.ctx?.state ?? 'not_started',
+        ok: false,
       });
-      emitter.setBuffer(buf);
-      emitter.setVolume(1.0);
-      this.activeVoiceCharacter = characterId;
-      this.activeVoiceSourceActive = true;
-      emitter.play();
+      console.error(`[Earth Voyage Voice] Cannot load "${id}" — VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE". Exact URL: ${diag.url}`);
+      return null;
+    }
+
+    const cached = this.voiceBufferCache.get(id);
+    if (cached) {
+      this.upsertVoiceDiagnostic({
+        id,
+        character,
+        url,
+        requestedAt: nowTime,
+        httpStatus: '200 (cached)',
+        contentType: this.voiceDiagnosticById.get(id)?.contentType || 'audio/mpeg',
+        decodeResult: `success (cached ${cached.duration.toFixed(2)}s)`,
+        playbackMethod: '3D PositionalAudio',
+        contextState: this.ctx?.state ?? 'not_started',
+        ok: true,
+      });
+      console.log(`[Earth Voyage Voice] Cache hit for "${id}" (${url}), AudioContext: ${this.ctx?.state}`);
+      return cached;
+    }
+
+    if (this.fallbackVoiceTargets.has(id)) {
+      return null;
+    }
+
+    const inflight = this.voiceFetchPromises.get(id);
+    if (inflight) return inflight;
+
+    const ctx = this.ctx;
+    if (!ctx) {
+      console.error(`[Earth Voyage Voice] No AudioContext available when requesting "${id}" (${url})`);
+      this.upsertVoiceDiagnostic({
+        id,
+        character,
+        url,
+        requestedAt: nowTime,
+        httpStatus: 'Not fetched',
+        contentType: '—',
+        decodeResult: 'Error: AudioContext not created yet',
+        playbackMethod: 'none',
+        contextState: 'not_started',
+        ok: false,
+      });
+      return null;
+    }
+
+    const diag = this.upsertVoiceDiagnostic({
+      id,
+      character,
+      url,
+      requestedAt: nowTime,
+      httpStatus: 'Fetching...',
+      contentType: '—',
+      decodeResult: 'Pending...',
+      playbackMethod: 'Pending...',
+      contextState: ctx.state,
+      ok: false,
+    });
+
+    const promise = (async () => {
+      let fetchSucceeded = false;
+      try {
+        console.log(`[Earth Voyage Voice] Step 1/3 fetch(url) for "${id}": ${url} (AudioContext=${ctx.state})`);
+        const res = await fetch(url);
+        const statusLabel = `${res.status}${res.statusText ? ' ' + res.statusText : ''}`;
+        const ctype = res.headers.get('content-type') || '(none)';
+        diag.httpStatus = statusLabel;
+        diag.contentType = ctype;
+        diag.contextState = ctx.state;
+        this.emitDiagnostics();
+
+        console.log(`[Earth Voyage Voice] Step 2/3 HTTP response for "${id}": status=${statusLabel}, content-type="${ctype}", url=${url}`);
+
+        if (!res.ok) {
+          const httpErr = new Error(`HTTP ${statusLabel} loading ${url}`);
+          diag.decodeResult = `Fetch failed: HTTP ${statusLabel}`;
+          diag.playbackMethod = 'none';
+          diag.ok = false;
+          this.failedVoiceIds.add(id);
+          this.emitDiagnostics();
+          console.error(`[Earth Voyage Voice] HTTP failure for "${id}" (${url}): ${httpErr.message}`);
+          return null;
+        }
+
+        fetchSucceeded = true;
+        if (ctype.toLowerCase().includes('text/html')) {
+          console.error(`[Earth Voyage Voice] Unexpected content-type "${ctype}" (HTML) for "${id}" at exact URL: ${url}`);
+        }
+
+        const arr = await res.arrayBuffer();
+        console.log(`[Earth Voyage Voice] Step 3/3 decoding ${arr.byteLength} bytes for "${id}" (${url})...`);
+        const decoded = await this.decodeAudioBufferCompat(ctx, arr);
+        this.voiceBufferCache.set(id, decoded);
+
+        diag.decodeResult = `success (${decoded.duration.toFixed(2)}s, ${decoded.sampleRate}Hz)`;
+        diag.playbackMethod = '3D PositionalAudio';
+        diag.contextState = ctx.state;
+        diag.ok = true;
+        this.emitDiagnostics();
+        console.log(`[Earth Voyage Voice] Decoded "${id}" successfully (${decoded.duration.toFixed(2)}s): ${url}`);
+        return decoded;
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        diag.contextState = ctx.state;
+        if (!fetchSucceeded) {
+          diag.httpStatus = diag.httpStatus === 'Fetching...' ? 'Fetch error / CORS' : diag.httpStatus;
+          diag.decodeResult = `Fetch error: ${errMsg} (will try HTMLAudioElement fallback)`;
+        } else {
+          diag.decodeResult = `decodeAudioData error: ${errMsg} (will try HTMLAudioElement fallback)`;
+        }
+        diag.playbackMethod = 'HTMLAudioElement fallback ready';
+        diag.ok = false;
+        this.failedVoiceIds.add(id);
+        this.fallbackVoiceTargets.set(id, { url, allowCorsRouting: fetchSucceeded });
+        this.emitDiagnostics();
+        console.error(`[Earth Voyage Voice] Failed load/decode for "${id}" at exact URL "${url}":`, err);
+        return null;
+      } finally {
+        this.voiceFetchPromises.delete(id);
+      }
+    })();
+
+    this.voiceFetchPromises.set(id, promise);
+    return promise;
+  }
+
+  /**
+   * Preloads priority lines (nino_01 and guide_01) immediately after Start,
+   * then preloads the remaining manifest lines cleanly in the background.
+   */
+  public preloadVoicesOnStart(): void {
+    if (this.preloadingStarted || !this.ctx) return;
+    if (!this.isVoiceBaseUrlConfigured()) {
+      if (!this.unconfiguredLogged) {
+        this.unconfiguredLogged = true;
+        console.error('[Earth Voyage Voice] VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE"; skipping background preload:', this.rawVoiceBaseUrl);
+      }
+      return;
+    }
+    this.preloadingStarted = true;
+    console.log('[Earth Voyage Voice] Starting voice preload from:', this.rawVoiceBaseUrl);
+
+    void (async () => {
+      await Promise.allSettled(
+        PRIORITY_VOICE_IDS.map((id) => this.fetchAndDecodeVoiceLine(id))
+      );
+
+      const remaining = ALL_VOICE_IDS.filter(
+        (id) => !PRIORITY_VOICE_IDS.includes(id)
+      );
+      for (let i = 0; i < remaining.length; i += 2) {
+        const batch = remaining.slice(i, i + 2);
+        await Promise.allSettled(batch.map((id) => this.fetchAndDecodeVoiceLine(id)));
+      }
+    })();
+  }
+
+  public isCharacterVoicePlaying(characterId: VoiceCharacterId): boolean {
+    const emitter = this.npcVoiceEmitters[characterId];
+    const htmlActive = this.activeHtmlVoice[characterId];
+    return Boolean(
+      (this.isBrowserSpeechSpeaking && this.browserSpeechChar === characterId) ||
+        (this.playingChars[characterId] &&
+          ((emitter && emitter.isPlaying) || (htmlActive && !htmlActive.audio.paused && !htmlActive.audio.ended)))
+    );
+  }
+
+  public stopBrowserSpeech(): void {
+    this.activeBrowserSpeechToken += 1;
+    this.isBrowserSpeechSpeaking = false;
+    this.browserSpeechChar = null;
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {}
+  }
+
+  public speakWithBrowserSynthesis(
+    text: string,
+    speaker: VoiceCharacterId | 'traveler' = 'consultant',
+    callbacks?: VoicePlaybackCallbacks
+  ): boolean {
+    if (this.muted) return false;
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return false;
+    const clean = (text || '').replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '').trim();
+    if (!clean) return false;
+
+    const token = ++this.activeBrowserSpeechToken;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.lang = 'en-US';
+      utter.volume = this.muted
+        ? 0
+        : Math.max(0.05, Math.min(1, this.volumes.master * this.volumes.voice));
+      utter.rate = speaker === 'guide' ? 1.03 : speaker === 'traveler' ? 1.01 : 0.98;
+      utter.pitch = speaker === 'consultant' ? 1.12 : speaker === 'guide' ? 0.94 : 1.02 + (Math.random() - 0.5) * 0.14;
+
+      const voices = window.speechSynthesis.getVoices ? window.speechSynthesis.getVoices() : [];
+      const enVoices = voices.filter((v) => /^en/i.test(v.lang));
+      if (enVoices.length > 0) {
+        if (speaker === 'consultant') {
+          const fem = enVoices.find((v) => /female|samantha|victoria|karen|zira|aria|jenny|google us english/i.test(v.name));
+          utter.voice = fem || enVoices[0];
+        } else if (speaker === 'guide') {
+          const male = enVoices.find((v) => /male|daniel|alex|david|mark|guy|google uk english male/i.test(v.name));
+          utter.voice = male || enVoices[0];
+        } else {
+          utter.voice = enVoices[Math.floor(Math.random() * enVoices.length)];
+        }
+      }
+
+      this.isBrowserSpeechSpeaking = true;
+      this.browserSpeechChar = speaker;
+
+      const done = () => {
+        if (this.activeBrowserSpeechToken !== token) return;
+        this.isBrowserSpeechSpeaking = false;
+        this.browserSpeechChar = null;
+        callbacks?.onEnd?.();
+      };
+
+      utter.onstart = () => {
+        if (this.activeBrowserSpeechToken !== token) return;
+        callbacks?.onStart?.();
+      };
+      utter.onend = done;
+      utter.onerror = done;
+
+      window.speechSynthesis.speak(utter);
+      callbacks?.onStart?.();
       return true;
     } catch {
-      this.activeVoiceSourceActive = false;
-      this.activeVoiceCharacter = null;
+      this.isBrowserSpeechSpeaking = false;
+      this.browserSpeechChar = null;
       return false;
     }
   }
 
-  private trySpeechSynthesisFallback(characterId: 'guide' | 'consultant', text: string): void {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-    try {
-      const voices = window.speechSynthesis.getVoices();
-      const kaVoice = voices.find((v) => v.lang && v.lang.toLowerCase().startsWith('ka'));
-      if (!kaVoice) return;
-
-      const cleanText = text.replace(/[\u{1F300}-\u{1FAFF}]/gu, '').trim();
-      if (!cleanText) return;
-      const utt = new SpeechSynthesisUtterance(cleanText);
-      utt.voice = kaVoice;
-      utt.lang = kaVoice.lang;
-      utt.pitch = characterId === 'guide' ? 0.96 : 1.1;
-      utt.rate = 1.02;
-      utt.volume = Math.max(0, Math.min(1, this.volumes.master * this.volumes.voice));
-      utt.onstart = () => {
-        this.activeVoiceCharacter = characterId;
-        this.activeVoiceSourceActive = true;
-      };
-      utt.onend = () => {
-        if (this.activeVoiceCharacter === characterId) {
-          this.activeVoiceCharacter = null;
-          this.activeVoiceSourceActive = false;
-        }
-      };
-      this.activeVoiceUtterance = utt;
-      window.speechSynthesis.speak(utt);
-    } catch {
-      // Ignore speechSynthesis errors
+  public stopCharacterVoice(characterId: VoiceCharacterId): void {
+    this.voiceRequestIds[characterId] += 1;
+    this.playbackTokens[characterId] += 1;
+    if (this.browserSpeechChar === characterId) {
+      this.stopBrowserSpeech();
     }
-  }
 
-  public stopVoice(): void {
-    this.voiceRequestId += 1;
-    (['guide', 'consultant'] as const).forEach((id) => {
-      const em = this.npcVoiceEmitters[id];
-      if (em && em.isPlaying) {
+    const em = this.npcVoiceEmitters[characterId];
+    if (em) {
+      em.onEnded = () => {};
+      if (em.isPlaying) {
         try {
           em.stop();
         } catch {}
       }
-    });
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    }
+
+    const htmlState = this.activeHtmlVoice[characterId];
+    if (htmlState) {
+      this.activeHtmlVoice[characterId] = null;
       try {
-        window.speechSynthesis.cancel();
+        htmlState.audio.onended = null;
+        htmlState.audio.onerror = null;
+        htmlState.audio.pause();
+        htmlState.audio.currentTime = 0;
+        if (htmlState.mediaSource) {
+          htmlState.mediaSource.disconnect();
+        }
       } catch {}
     }
-    this.activeVoiceUtterance = null;
-    this.activeVoiceSourceActive = false;
-    this.activeVoiceCharacter = null;
+
+    const oldCb = this.onEndedCallbacks[characterId];
+    this.onEndedCallbacks[characterId] = null;
+    this.playingChars[characterId] = false;
+    this.smoothedLipAmp[characterId] = 0;
+    if (oldCb) {
+      try {
+        oldCb();
+      } catch {}
+    }
   }
 
-  public getVoiceLipSyncAmplitude(characterId: 'guide' | 'consultant'): number {
+  public stopVoice(): void {
+    this.stopCharacterVoice('guide');
+    this.stopCharacterVoice('consultant');
+    this.stopBrowserSpeech();
+  }
+
+  private playDecodedVoiceBuffer3D(
+    characterId: VoiceCharacterId,
+    buf: AudioBuffer,
+    reqId: number,
+    callbacks?: VoicePlaybackCallbacks
+  ): boolean {
+    if (this.muted || !this.initialized || reqId !== this.voiceRequestIds[characterId]) {
+      return false;
+    }
+    const emitter = this.npcVoiceEmitters[characterId];
+    if (!emitter) return false;
+
+    try {
+      if (emitter.isPlaying) {
+        try {
+          emitter.stop();
+        } catch {}
+      }
+
+      const token = ++this.playbackTokens[characterId];
+      this.onEndedCallbacks[characterId] = callbacks?.onEnd ?? null;
+
+      emitter.onEnded = () => {
+        if (this.playbackTokens[characterId] !== token) return;
+        this.playingChars[characterId] = false;
+        this.smoothedLipAmp[characterId] = 0;
+        const cb = this.onEndedCallbacks[characterId];
+        this.onEndedCallbacks[characterId] = null;
+        if (cb) {
+          try {
+            cb();
+          } catch {}
+        }
+      };
+
+      emitter.setBuffer(buf);
+      emitter.setVolume(1.0);
+      this.playingChars[characterId] = true;
+      emitter.play();
+
+      if (callbacks?.onStart) {
+        try {
+          callbacks.onStart();
+        } catch {}
+      }
+      return true;
+    } catch (err) {
+      console.error(`[Earth Voyage Voice] Failed to play 3D voice buffer for ${characterId}:`, err);
+      this.playingChars[characterId] = false;
+      this.onEndedCallbacks[characterId] = null;
+      return false;
+    }
+  }
+
+  private async playHtmlAudioFallback(
+    id: string,
+    characterId: VoiceCharacterId,
+    url: string,
+    allowCorsRouting: boolean,
+    reqId: number,
+    callbacks?: VoicePlaybackCallbacks
+  ): Promise<boolean> {
+    if (this.muted || reqId !== this.voiceRequestIds[characterId]) {
+      return false;
+    }
+
+    const diag = this.voiceDiagnosticById.get(id);
+    console.log(`[Earth Voyage Voice] Trying HTMLAudioElement fallback for "${id}": ${url} (allowCorsRouting=${allowCorsRouting})`);
+
+    const tryWithElement = async (useWebAudioRouting: boolean): Promise<boolean> => {
+      const audioEl = useWebAudioRouting ? new Audio() : new Audio(url);
+      let mediaSource: MediaElementAudioSourceNode | null = null;
+      let routed = false;
+
+      if (useWebAudioRouting) {
+        audioEl.crossOrigin = 'anonymous';
+        audioEl.src = url;
+        if (this.ctx && this.voiceGain) {
+          try {
+            mediaSource = this.ctx.createMediaElementSource(audioEl);
+            mediaSource.connect(this.voiceGain);
+            if (this.voiceAnalyser) {
+              mediaSource.connect(this.voiceAnalyser);
+            }
+            audioEl.volume = 1.0;
+            routed = true;
+          } catch (routeErr) {
+            console.error(`[Earth Voyage Voice] Could not route HTMLAudioElement through masterGain (${url}), using direct volume:`, routeErr);
+            routed = false;
+            mediaSource = null;
+          }
+        }
+      }
+
+      if (!routed) {
+        audioEl.volume = this.muted
+          ? 0
+          : Math.max(0, Math.min(1, this.volumes.master * this.volumes.voice));
+      }
+
+      const token = ++this.playbackTokens[characterId];
+      this.activeHtmlVoice[characterId] = { audio: audioEl, routedViaWebAudio: routed, mediaSource };
+      this.onEndedCallbacks[characterId] = callbacks?.onEnd ?? null;
+
+      audioEl.onended = () => {
+        if (this.playbackTokens[characterId] !== token) return;
+        if (this.activeHtmlVoice[characterId]?.audio === audioEl) {
+          this.activeHtmlVoice[characterId] = null;
+        }
+        try {
+          mediaSource?.disconnect();
+        } catch {}
+        this.playingChars[characterId] = false;
+        this.smoothedLipAmp[characterId] = 0;
+        const cb = this.onEndedCallbacks[characterId];
+        this.onEndedCallbacks[characterId] = null;
+        if (cb) {
+          try {
+            cb();
+          } catch {}
+        }
+      };
+
+      audioEl.onerror = () => {
+        const mediaErr = audioEl.error ? `code ${audioEl.error.code} (${audioEl.error.message || 'media error'})` : 'unknown media error';
+        console.error(`[Earth Voyage Voice] HTMLAudioElement error for "${id}" (${url}): ${mediaErr}`);
+        if (diag) {
+          diag.decodeResult = `${diag.decodeResult} | HTMLAudio error: ${mediaErr}`;
+          diag.playbackMethod = 'failed';
+          diag.ok = false;
+          this.emitDiagnostics();
+        }
+        if (this.playbackTokens[characterId] === token) {
+          this.activeHtmlVoice[characterId] = null;
+          this.playingChars[characterId] = false;
+          const cb = this.onEndedCallbacks[characterId];
+          this.onEndedCallbacks[characterId] = null;
+          if (cb) {
+            try {
+              cb();
+            } catch {}
+          }
+        }
+      };
+
+      try {
+        this.playingChars[characterId] = true;
+        await audioEl.play();
+        if (reqId !== this.voiceRequestIds[characterId] || this.muted) {
+          audioEl.pause();
+          return false;
+        }
+        if (diag) {
+          diag.playbackMethod = routed
+            ? 'HTMLAudioElement -> masterGain'
+            : 'HTMLAudioElement (synced to master)';
+          diag.contextState = this.ctx?.state ?? 'not_started';
+          diag.ok = true;
+          this.emitDiagnostics();
+        }
+        console.log(`[Earth Voyage Voice] HTMLAudioElement fallback playing "${id}" (${diag?.playbackMethod}): ${url}`);
+        callbacks?.onStart?.();
+        return true;
+      } catch (playErr) {
+        const playErrMsg = playErr instanceof Error ? playErr.message : String(playErr);
+        console.error(`[Earth Voyage Voice] HTMLAudioElement.play() failed for "${id}" (${url}):`, playErr);
+        if (this.activeHtmlVoice[characterId]?.audio === audioEl) {
+          this.activeHtmlVoice[characterId] = null;
+        }
+        try {
+          mediaSource?.disconnect();
+        } catch {}
+        this.playingChars[characterId] = false;
+        this.onEndedCallbacks[characterId] = null;
+        if (diag) {
+          diag.decodeResult = `${diag.decodeResult} | HTMLAudio.play() error: ${playErrMsg}`;
+          diag.playbackMethod = 'failed';
+          diag.ok = false;
+          this.emitDiagnostics();
+        }
+        return false;
+      }
+    };
+
+    if (allowCorsRouting) {
+      const ok = await tryWithElement(true);
+      if (ok) return true;
+      // Retry without crossOrigin/WebAudio routing in case CORS blocked MediaElementAudioSourceNode
+      if (reqId === this.voiceRequestIds[characterId] && !this.muted) {
+        return tryWithElement(false);
+      }
+      return false;
+    }
+
+    return tryWithElement(false);
+  }
+
+  /**
+   * Plays a fixed pre-recorded hosted MP3 voice line by ID (never uses Gemini TTS).
+   * Returns true if audio actually started playing, or false on mute / load failure.
+   */
+  public async playVoiceLine(
+    id: VoiceLineId | string,
+    callbacks?: VoicePlaybackCallbacks
+  ): Promise<boolean> {
+    const entry = this.voiceManifest[id];
+    if (!entry) {
+      console.error(`[Earth Voyage Voice] Unknown voice manifest id: ${id}`);
+      return false;
+    }
+
+    const characterId = entry.character;
+    this.stopCharacterVoice(characterId);
+    const reqId = this.voiceRequestIds[characterId];
+    const url = this.getVoiceFileUrl(id);
+
+    await this.ensureAudioContextRunning(`playVoiceLine(${id})`, 250);
+    console.log(`[Earth Voyage Voice] playVoiceLine("${id}") requested -> url=${url}, ctx=${this.ctx?.state ?? 'not_started'}, muted=${this.muted}, master=${this.volumes.master}`);
+
+    if (!this.isVoiceBaseUrlConfigured()) {
+      this.upsertVoiceDiagnostic({
+        id,
+        character: characterId,
+        url,
+        requestedAt: new Date().toLocaleTimeString(),
+        httpStatus: 'Not fetched',
+        contentType: '—',
+        decodeResult: 'Error: VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE"',
+        playbackMethod: 'none',
+        contextState: this.ctx?.state ?? 'not_started',
+        ok: false,
+      });
+      console.error(`[Earth Voyage Voice] Cannot play "${id}" because VOICE_BASE_URL is not configured. Exact URL: ${url}`);
+      return false;
+    }
+
+    if (!this.initialized || !this.ctx) {
+      this.upsertVoiceDiagnostic({
+        id,
+        character: characterId,
+        url,
+        requestedAt: new Date().toLocaleTimeString(),
+        httpStatus: 'Not fetched',
+        contentType: '—',
+        decodeResult: 'Error: AudioManager not initialized yet',
+        playbackMethod: 'none',
+        contextState: 'not_started',
+        ok: false,
+      });
+      console.error(`[Earth Voyage Voice] Cannot play "${id}" — AudioManager not initialized. Exact URL: ${url}`);
+      return false;
+    }
+
+    if (this.muted) {
+      this.upsertVoiceDiagnostic({
+        id,
+        character: characterId,
+        url,
+        requestedAt: new Date().toLocaleTimeString(),
+        httpStatus: 'Skipped (muted)',
+        contentType: '—',
+        decodeResult: 'Muted by speaker toggle',
+        playbackMethod: 'none',
+        contextState: this.ctx.state,
+        ok: false,
+      });
+      console.log(`[Earth Voyage Voice] Skipped "${id}" because audio is muted (${url})`);
+      return false;
+    }
+
+    const buf = await this.fetchAndDecodeVoiceLine(id);
+    if (reqId !== this.voiceRequestIds[characterId] || this.muted) {
+      return false;
+    }
+
+    if (buf) {
+      const started = this.playDecodedVoiceBuffer3D(characterId, buf, reqId, callbacks);
+      const diag = this.voiceDiagnosticById.get(id);
+      if (diag) {
+        diag.contextState = this.ctx.state;
+        diag.playbackMethod = started ? '3D PositionalAudio -> masterGain' : 'failed to start 3D emitter';
+        this.emitDiagnostics();
+      }
+      return started;
+    }
+
+    const fallbackTarget = this.fallbackVoiceTargets.get(id);
+    if (fallbackTarget) {
+      return this.playHtmlAudioFallback(
+        id,
+        characterId,
+        fallbackTarget.url,
+        fallbackTarget.allowCorsRouting,
+        reqId,
+        callbacks
+      );
+    }
+
+    return false;
+  }
+
+  /**
+   * Plays Consultant's dynamic free-form Gemini AI reply via Gemini TTS (when enabled).
+   * Never used for fixed manifest lines.
+   */
+  public async playDynamicGeminiVoice(
+    characterId: VoiceCharacterId,
+    text: string,
+    callbacks?: VoicePlaybackCallbacks
+  ): Promise<boolean> {
+    this.stopCharacterVoice(characterId);
+    const reqId = this.voiceRequestIds[characterId];
+
+    await this.ensureAudioContextRunning('playDynamicGeminiVoice', 250);
+    if (!this.useGeminiTtsForDynamic || !this.initialized || this.muted || !this.ctx) {
+      return false;
+    }
+
+    const cleanText = (text || '')
+      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 700);
+    if (!cleanText) return false;
+
+    const cacheKey = `gemini-tts:${characterId}:${cleanText}`;
+    let buf = this.voiceBufferCache.get(cacheKey);
+    if (!buf) {
+      try {
+        const res = await fetch('/api/audio/gemini-tts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ characterId, text: cleanText }),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status} from /api/audio/gemini-tts`);
+        }
+        const arr = await res.arrayBuffer();
+        if (reqId !== this.voiceRequestIds[characterId] || !this.ctx) return false;
+        buf = await this.decodeAudioBufferCompat(this.ctx, arr);
+        this.voiceBufferCache.set(cacheKey, buf);
+      } catch (err) {
+        console.error('[Earth Voyage Voice] Dynamic Gemini TTS failed:', err);
+        return false;
+      }
+    }
+
+    if (!buf || reqId !== this.voiceRequestIds[characterId] || this.muted) {
+      return false;
+    }
+    return this.playDecodedVoiceBuffer3D(characterId, buf, reqId, callbacks);
+  }
+
+  public getVoiceLipSyncAmplitude(characterId: VoiceCharacterId): number {
+    const htmlActive = this.activeHtmlVoice[characterId];
+    if (htmlActive && !htmlActive.routedViaWebAudio && !htmlActive.audio.paused && !htmlActive.audio.ended) {
+      const t = performance.now() * 0.015;
+      const target = 0.28 + Math.abs(Math.sin(t)) * 0.35;
+      this.smoothedLipAmp[characterId] =
+        this.smoothedLipAmp[characterId] * 0.52 + target * 0.48;
+      return this.smoothedLipAmp[characterId];
+    }
+
     if (
-      !this.activeVoiceSourceActive ||
-      this.activeVoiceCharacter !== characterId ||
+      !this.isCharacterVoicePlaying(characterId) ||
       !this.voiceAnalyser ||
       !this.voiceAnalyserData
     ) {
-      return 0;
+      this.smoothedLipAmp[characterId] *= 0.65;
+      if (this.smoothedLipAmp[characterId] < 0.01) {
+        this.smoothedLipAmp[characterId] = 0;
+      }
+      return this.smoothedLipAmp[characterId];
     }
-    const em = this.npcVoiceEmitters[characterId];
-    if (!em || !em.isPlaying) return 0;
+
     this.voiceAnalyser.getByteTimeDomainData(this.voiceAnalyserData);
     let sumSq = 0;
     for (let i = 0; i < this.voiceAnalyserData.length; i++) {
@@ -907,7 +1667,10 @@ export class AudioManager {
       sumSq += norm * norm;
     }
     const rms = Math.sqrt(sumSq / this.voiceAnalyserData.length);
-    return Math.min(1, rms * 4.5);
+    const target = Math.min(1, rms * 5.2);
+    this.smoothedLipAmp[characterId] =
+      this.smoothedLipAmp[characterId] * 0.52 + target * 0.48;
+    return this.smoothedLipAmp[characterId];
   }
 
   // =========================================================================
@@ -931,20 +1694,9 @@ export class AudioManager {
       }
     }
 
-    // 2. Surface-aware footsteps synchronized with playerChar.walkPhase
-    if (playerChar && mode === 'PLAYING' && (playerChar.walkSpeedNorm || 0) > 0.12) {
-      const cycle = Math.floor(playerChar.walkPhase / Math.PI);
-      if (cycle !== this.lastStepPhaseCycle) {
-        this.lastStepPhaseCycle = cycle;
-        this.playFootstep(playerChar.root.position, cycle % 2 === 0);
-      }
-    } else if (playerChar) {
-      this.lastStepPhaseCycle = Math.floor((playerChar.walkPhase || 0) / Math.PI);
-    }
-
-    // 3. Subtle proximity chime when entering NPC or Travel Journal range
+    // 2. Subtle proximity chime when entering valid interactable range
     if (mode === 'PLAYING' && nearTarget && nearTarget !== this.lastNearTarget) {
-      this.playUi('proximity_ping', { volume: 0.34 });
+      this.playUi('proximity_ping', { volume: 0.28 });
     }
     this.lastNearTarget = nearTarget;
 
@@ -958,7 +1710,6 @@ export class AudioManager {
       const px = playerChar.root.position.x;
       const pz = playerChar.root.position.z;
 
-      // Closer to open storefront (+Z) or side window (-X) => warmer coastal atmosphere
       const doorFactor = Math.max(0, Math.min(1, (pz + 1.0) / 5.2));
       const windowFactor = Math.max(0, Math.min(1, (-px - 0.5) / 4.2));
       const coastalBlend = Math.max(doorFactor, windowFactor * 0.85);
@@ -998,30 +1749,25 @@ export class AudioManager {
   // =========================================================================
 
   public getDiagnostics() {
-    const missingVoices = VOICE_LINES.filter((v) => {
-      const stem = v.filename.replace(/\.[^.]+$/, '');
-      return !['.wav', '.mp3', '.ogg', '.m4a', '.webm'].some((ext) =>
-        this.availableVoiceFiles.has(`${stem}${ext}`)
-      );
-    }).map((v) => v.filename);
-
     return {
       initialized: this.initialized,
       contextState: this.ctx?.state ?? 'not_started',
       muted: this.muted,
       volumes: this.getVolumes(),
+      voiceBaseUrl: this.voiceBaseUrl,
+      useGeminiTtsForDynamic: this.useGeminiTtsForDynamic,
+      cachedVoicesCount: this.voiceBufferCache.size,
+      failedVoiceIds: Array.from(this.failedVoiceIds),
       spatialPoolBusy: this.spatialPool.filter((s) => s.busy).length,
       spatialPoolTotal: this.spatialPool.length,
       uiPoolBusy: this.uiPool.filter((s) => s.busy).length,
       cachedSfxBuffers: this.buffers.size,
-      loadedQwenVoices: Array.from(this.availableVoiceFiles),
-      missingQwenVoicesCount: missingVoices.length,
-      missingQwenVoices: missingVoices,
     };
   }
 
   public dispose(): void {
     this.stopVoice();
+    this.stopBrowserSpeech();
     for (const node of this.environmentalNodes) {
       try {
         if (node.audio.isPlaying) node.audio.stop();
@@ -1055,6 +1801,7 @@ export class AudioManager {
     }
     this.buffers.clear();
     this.voiceBufferCache.clear();
+    this.voiceFetchPromises.clear();
     this.initialized = false;
   }
 
@@ -1072,7 +1819,7 @@ export class AudioManager {
         const t = i / len;
         const env = Math.pow(1 - t, decay);
         const white = Math.random() * 2 - 1;
-        lp = lp * 0.72 + white * 0.28; // warm wooden-room HF damping
+        lp = lp * 0.72 + white * 0.28;
         data[i] = lp * env;
       }
     }
@@ -1140,7 +1887,6 @@ export class AudioManager {
   }
 
   private buildProceduralBufferLibrary(ctx: AudioContext): void {
-    // 1. Wood Footstep Variations (warm low-mid resonant plank knock + crisp sole tap)
     for (let v = 0; v < 4; v++) {
       const baseF = 115 + v * 9;
       let lp = 0;
@@ -1156,7 +1902,6 @@ export class AudioManager {
       );
     }
 
-    // 2. Soft Rug / Welcome Mat Footstep Variations
     for (let v = 0; v < 3; v++) {
       let lp = 0;
       this.buffers.set(
@@ -1170,7 +1915,6 @@ export class AudioManager {
       );
     }
 
-    // 3. Furniture / Wall Collision Bump
     this.buffers.set(
       'bump_wood',
       this.makeBuffer(ctx, 0.22, (t) => {
@@ -1179,7 +1923,6 @@ export class AudioManager {
       })
     );
 
-    // 4. Entrance Boutique Door Chime (warm brass fifth + octave)
     this.buffers.set(
       'door_chime',
       this.makeBuffer(ctx, 1.3, (t) => {
@@ -1190,7 +1933,6 @@ export class AudioManager {
       })
     );
 
-    // 5. Spinning Desk Globe (brass bearing whir + soft travel chime)
     let gLp = 0;
     this.buffers.set(
       'globe_spin',
@@ -1204,7 +1946,6 @@ export class AudioManager {
       })
     );
 
-    // 6. Proximity Ping & Dialogue Chimes
     this.buffers.set(
       'proximity_ping',
       this.makeBuffer(ctx, 0.35, (t) => {
@@ -1233,7 +1974,6 @@ export class AudioManager {
       })
     );
 
-    // 7. Gentle Character Dialogue Typewriter Cadence Ticks
     this.buffers.set(
       'type_tick_luka',
       this.makeBuffer(ctx, 0.055, (t) => Math.sin(2 * Math.PI * 360 * t) * Math.exp(-t * 75) * 0.32)
@@ -1243,7 +1983,6 @@ export class AudioManager {
       this.makeBuffer(ctx, 0.055, (t) => Math.sin(2 * Math.PI * 490 * t) * Math.exp(-t * 75) * 0.28)
     );
 
-    // 8. UI & Chat Feedback Sounds
     this.buffers.set(
       'ui_click',
       this.makeBuffer(ctx, 0.07, (t) => Math.sin(2 * Math.PI * 680 * t) * Math.exp(-t * 58) * 0.35)
@@ -1276,7 +2015,6 @@ export class AudioManager {
       })
     );
 
-    // 9. Travel Journal Paper, Camera Shutter, Stickers & Export
     let paperLp = 0;
     this.buffers.set(
       'journal_open',
@@ -1343,7 +2081,6 @@ export class AudioManager {
       })
     );
 
-    // 10. Booking Bag, Zipper, Desk Items & Passport Stamp
     this.buffers.set(
       'bag_thud',
       this.makeBuffer(ctx, 0.28, (t) => {
@@ -1424,12 +2161,60 @@ export class AudioManager {
       })
     );
 
-    // 11. Environmental Seamless Loops
-    // Coastal ocean waves + evening breeze
+    let coffeeLp = 0;
+    this.buffers.set(
+      'coffee_brew',
+      this.makeBuffer(ctx, 0.9, (t) => {
+        const n = Math.random() * 2 - 1;
+        coffeeLp = coffeeLp * 0.68 + n * 0.32;
+        const steam = coffeeLp * Math.sin(Math.PI * Math.min(1, t / 0.55)) * (t < 0.55 ? 0.26 : 0);
+        const ping1 = t > 0.52 ? Math.sin(2 * Math.PI * 783.99 * (t - 0.52)) * Math.exp(-(t - 0.52) * 8) * 0.25 : 0;
+        const ping2 = t > 0.62 ? Math.sin(2 * Math.PI * 1046.5 * (t - 0.62)) * Math.exp(-(t - 0.62) * 6.5) * 0.26 : 0;
+        return steam + ping1 + ping2;
+      })
+    );
+
+    let gateLp = 0;
+    this.buffers.set(
+      'gate_unlock',
+      this.makeBuffer(ctx, 1.15, (t) => {
+        const beep1 = Math.sin(2 * Math.PI * 880 * t) * Math.exp(-t * 14) * 0.25;
+        const beep2 = t > 0.14 ? Math.sin(2 * Math.PI * 1174.66 * (t - 0.14)) * Math.exp(-(t - 0.14) * 11) * 0.26 : 0;
+        const n = Math.random() * 2 - 1;
+        gateLp = gateLp * 0.86 + n * 0.14;
+        const whooshT = t - 0.28;
+        const whoosh = whooshT > 0 ? gateLp * Math.sin(Math.PI * Math.min(1, whooshT / 0.8)) * 0.34 : 0;
+        return beep1 + beep2 + whoosh;
+      })
+    );
+
+    this.buffers.set(
+      'tv_switch',
+      this.makeBuffer(ctx, 0.16, (t) => {
+        const a = Math.sin(2 * Math.PI * 740 * t) * Math.exp(-t * 28) * 0.24;
+        const b = t > 0.04 ? Math.sin(2 * Math.PI * 1108.73 * (t - 0.04)) * Math.exp(-(t - 0.04) * 24) * 0.2 : 0;
+        return a + b;
+      })
+    );
+
+    this.buffers.set(
+      'finale_chime',
+      this.makeBuffer(ctx, 1.6, (t) => {
+        const notes = [523.25, 659.25, 783.99, 1046.5, 1318.51];
+        let s = 0;
+        notes.forEach((f, idx) => {
+          const dt = t - idx * 0.09;
+          if (dt > 0) {
+            s += Math.sin(2 * Math.PI * f * dt) * Math.exp(-dt * 2.1) * 0.18;
+          }
+        });
+        return s;
+      })
+    );
+
     this.buffers.set(
       'env_coastal_waves',
       this.makeSeamlessLoopNoise(ctx, 8.0, (t, white, state) => {
-        // Double low-pass brownian surf + slow wave swell
         state.lp1 = state.lp1 * 0.94 + white * 0.06;
         state.lp2 = state.lp2 * 0.9 + state.lp1 * 0.1;
         const swell = 0.45 + 0.55 * (0.5 - 0.5 * Math.cos(2 * Math.PI * (t / 4.0)));
@@ -1437,7 +2222,6 @@ export class AudioManager {
       })
     );
 
-    // Tropical palm frond breeze rustle
     this.buffers.set(
       'env_palm_rustle',
       this.makeSeamlessLoopNoise(ctx, 6.0, (t, white, state) => {
@@ -1449,7 +2233,6 @@ export class AudioManager {
       })
     );
 
-    // Very warm low-level neon buzz (non-harsh soft rounded harmonic)
     this.buffers.set(
       'env_neon_hum',
       this.makeBuffer(ctx, 2.0, (t) => {
@@ -1460,7 +2243,6 @@ export class AudioManager {
       })
     );
 
-    // Open Travel Journal delicate shimmer
     this.buffers.set(
       'env_journal_shimmer',
       this.makeBuffer(ctx, 4.0, (t) => {
@@ -1474,12 +2256,11 @@ export class AudioManager {
       })
     );
 
-    // Warm Golden-Hour Tropical Lounge Music Loop (16 seconds: 4 lush mellow Rhodes-like chords)
     const chords = [
-      [174.61, 220.0, 261.63, 329.63], // Fmaj7
-      [164.81, 196.0, 246.94, 293.66], // Em7
-      [146.83, 220.0, 261.63, 329.63], // Dm9
-      [130.81, 196.0, 246.94, 329.63], // Cmaj7
+      [174.61, 220.0, 261.63, 329.63],
+      [164.81, 196.0, 246.94, 293.66],
+      [146.83, 220.0, 261.63, 329.63],
+      [130.81, 196.0, 246.94, 329.63],
     ];
     const barDur = 4.0;
     this.buffers.set(
@@ -1487,7 +2268,6 @@ export class AudioManager {
       this.makeStereoBuffer(ctx, 16.0, (t) => {
         const barIdx = Math.floor(t / barDur) % chords.length;
         const lt = t % barDur;
-        // Smooth fade in/out within each 4s bar so loop wraps seamlessly
         const attack = Math.min(1, lt / 0.35);
         const release = Math.min(1, (barDur - lt) / 0.55);
         const env = attack * release * (0.72 + 0.28 * Math.exp(-lt * 0.6));
@@ -1497,7 +2277,6 @@ export class AudioManager {
         let right = 0;
         for (let n = 0; n < notes.length; n++) {
           const f = notes[n];
-          // Soft fundamental + gentle warm 2nd harmonic
           const tone =
             Math.sin(2 * Math.PI * f * t) * 0.14 +
             Math.sin(2 * Math.PI * f * 2 * t) * 0.025 * Math.exp(-lt * 1.1);
@@ -1506,7 +2285,6 @@ export class AudioManager {
           right += tone * (1 + pan);
         }
 
-        // Gentle marimba/kalimba melodic sparkle on beats
         const beatIdx = Math.floor(lt / 1.0);
         const bt = lt - beatIdx * 1.0;
         const melNote = notes[(beatIdx + barIdx) % notes.length] * 2;

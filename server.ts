@@ -1,19 +1,23 @@
 import 'dotenv/config';
 import express, { type Request, type Response } from 'express';
-import fs from 'node:fs';
 import path from 'node:path';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { SPEAKER_PROFILES } from './src/audio/voiceLines';
+import { GEMINI_TTS_MODEL_ID, GEMINI_TTS_VOICES } from './src/audio/voiceLines';
+import {
+  FALLBACK_DATASET,
+  pickLocalFallbackRecommendations,
+  type DestinationRecord,
+} from './src/data/dawnShiftData';
 
 const PRIMARY_MODEL_ID = 'gemini-4-hydrogen';
 const FALLBACK_MODEL_ID = 'gemini-3.1-flash-lite';
 const PORT = Number(process.env.PORT) || 3000;
 
 const GUIDE_SYSTEM_INSTRUCTION =
-  'You are a friendly, casual travel guide at the Earth Voyage travel agency. Reply only in Georgian. Recommend destinations that are genuinely suitable for the given month (weather, season, crowds) and the traveler\'s preferences. Be concise.';
+  'You are a friendly, casual travel guide named Luka at the Earth Voyage travel agency. Reply only in English. Recommend destinations that are genuinely suitable for the given month (weather, season, crowds) and the traveler\'s preferences. Be concise.';
 
 const CONSULTANT_SYSTEM_INSTRUCTION =
-  'You are a professional, warm travel consultant at the Earth Voyage travel agency (a service that turns phone photos into real mailed postcards). Reply only in Georgian, in at most 4 short sentences. Never invent visa rules, prices or legal requirements; for visas, entry rules and health requirements, give general guidance and clearly tell the traveler to verify with the official government source. If asked something unrelated to travel, politely steer back.';
+  'You are Nino, a professional, warm travel consultant at the Earth Voyage travel agency (a service that turns phone photos into real mailed postcards). Reply only in English, in at most 4 short sentences. Never invent visa rules, prices or legal requirements; for visas, entry rules and health requirements, give general guidance and clearly tell the traveler to verify with the official government source. If asked something unrelated to travel, politely steer back.';
 
 interface ChatTurn {
   role: 'user' | 'model' | 'assistant';
@@ -29,17 +33,44 @@ interface TripPlanInput {
   interests?: string;
 }
 
+let cachedAiClient: GoogleGenAI | null = null;
+let cachedAiKey = '';
+let cachedTtsClient: GoogleGenAI | null = null;
+let cachedTtsKey = '';
+
 function getAiClient(): GoogleGenAI | null {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({
-    apiKey,
-    httpOptions: {
-      headers: {
-        'User-Agent': 'aistudio-build',
+  if (!cachedAiClient || cachedAiKey !== apiKey) {
+    cachedAiKey = apiKey;
+    cachedAiClient = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
       },
-    },
-  });
+    });
+  }
+  return cachedAiClient;
+}
+
+function getTtsClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  if (!cachedTtsClient || cachedTtsKey !== apiKey) {
+    cachedTtsKey = apiKey;
+    cachedTtsClient = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+  }
+  return cachedTtsClient;
 }
 
 function sanitizeText(value: unknown, maxLen = 500): string {
@@ -171,17 +202,8 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: '256kb' }));
 
-  // 1. Guide: generate 3 tailored destination recommendations + parsed month/duration
+  // 1. Guide: generate 3 tailored destination recommendations ONLY from the 10 allowed cityIds
   app.post('/api/guide/recommend', async (req: Request, res: Response) => {
-    const ai = getAiClient();
-    if (!ai) {
-      res.status(503).json({
-        error: 'სერვერზე GEMINI_API_KEY კონფიგურირებული არ არის.',
-        details: 'Missing process.env.GEMINI_API_KEY on server',
-      });
-      return;
-    }
-
     const body = req.body as Record<string, unknown> | undefined;
     const monthAndDuration = sanitizeText(body?.monthAndDuration, 240);
     const interests = sanitizeText(body?.interests, 240);
@@ -190,7 +212,68 @@ async function startServer() {
     const avoid = sanitizeText(body?.avoid, 240);
 
     if (!monthAndDuration || !interests || !budget || !companions) {
-      res.status(400).json({ error: 'გთხოვ, შეავსო მოგზაურობის ყველა პარამეტრი.' });
+      res.status(400).json({ error: 'Please answer all trip preference questions first.' });
+      return;
+    }
+
+    const rawAllowed = Array.isArray(body?.allowedDestinations) ? body.allowedDestinations : [];
+    const allowedMap = new Map<string, { cityId: string; cityName: string; tagline: string }>();
+    for (const item of rawAllowed) {
+      const rec = item as Record<string, unknown> | null;
+      const cid = sanitizeText(rec?.cityId, 60);
+      if (cid) {
+        allowedMap.set(cid.toLowerCase(), {
+          cityId: cid,
+          cityName: sanitizeText(rec?.cityName, 80) || cid,
+          tagline: sanitizeText(rec?.tagline, 160),
+        });
+      }
+    }
+    if (allowedMap.size === 0) {
+      for (const d of FALLBACK_DATASET.destinations) {
+        allowedMap.set(d.cityId.toLowerCase(), {
+          cityId: d.cityId,
+          cityName: d.cityName,
+          tagline: d.tagline,
+        });
+      }
+    }
+
+    const allowedList = Array.from(allowedMap.values());
+    const allowedIdsText = allowedList
+      .map((d) => `- "${d.cityId}" (${d.cityName}${d.tagline ? `: ${d.tagline}` : ''})`)
+      .join('\n');
+
+    const buildFallbackPayload = (parsedMonth?: string, parsedDuration?: string) => {
+      const fallbackTargets: DestinationRecord[] = allowedList.map((a) => {
+        const match = FALLBACK_DATASET.destinations.find(
+          (f) => f.cityId.toLowerCase() === a.cityId.toLowerCase()
+        );
+        return (
+          match || {
+            cityId: a.cityId,
+            cityName: a.cityName,
+            cityNameKa: a.cityName,
+            code: a.cityId.slice(0, 3).toUpperCase(),
+            photo: '',
+            tagline: a.tagline,
+            taglineKa: a.tagline,
+            palette: FALLBACK_DATASET.destinations[0].palette,
+          }
+        );
+      });
+      return {
+        month: sanitizeText(parsedMonth, 60) || monthAndDuration,
+        duration: sanitizeText(parsedDuration, 60) || 'Flexible',
+        recommendations: pickLocalFallbackRecommendations(interests, fallbackTargets),
+        usedFallback: true,
+      };
+    };
+
+    const ai = getAiClient();
+    if (!ai) {
+      console.warn('Guide recommend missing GEMINI_API_KEY; serving validated local fallback selection.');
+      res.json(buildFallbackPayload());
       return;
     }
 
@@ -200,12 +283,16 @@ async function startServer() {
       `- Enjoys most: ${interests}`,
       `- Budget level: ${budget}`,
       `- Traveling with: ${companions}`,
-      `- Wants to avoid: ${avoid || 'არაფერი კონკრეტული'}`,
+      `- Wants to avoid: ${avoid || 'Nothing specific'}`,
+      '',
+      'Allowed destination cityIds (you MUST pick ONLY from this exact list):',
+      allowedIdsText,
       '',
       'Task:',
-      '1) Extract concise Georgian "month" and "duration" strings from the first answer (if duration is not stated, use "მოქნილი").',
-      '2) Recommend EXACTLY 3 destinations genuinely suited to that month (weather, season, crowds) and these preferences.',
-      'For each destination provide: country (in Georgian), city (in Georgian), reason (1 short, lively sentence in Georgian explaining why it fits this month and their preferences), emoji (single mood emoji), and approximate geographic longitude (-180 to 180) and latitude (-90 to 90).',
+      '1) Extract concise English "month" and "duration" strings from the first answer (if duration is not stated, use "Flexible").',
+      '2) Choose EXACTLY 3 UNIQUE cityId values strictly from the Allowed destination cityIds list above.',
+      '3) For each, provide: cityId (exact match from the list) and reason (1 short, lively sentence in English explaining why it fits this month and their preferences).',
+      'Return JSON only.',
     ].join('\n');
 
     try {
@@ -227,14 +314,10 @@ async function startServer() {
                   items: {
                     type: Type.OBJECT,
                     properties: {
-                      country: { type: Type.STRING },
-                      city: { type: Type.STRING },
+                      cityId: { type: Type.STRING },
                       reason: { type: Type.STRING },
-                      emoji: { type: Type.STRING },
-                      longitude: { type: Type.NUMBER },
-                      latitude: { type: Type.NUMBER },
                     },
-                    required: ['country', 'city', 'reason', 'emoji', 'longitude', 'latitude'],
+                    required: ['cityId', 'reason'],
                   },
                 },
               },
@@ -248,52 +331,47 @@ async function startServer() {
         month?: string;
         duration?: string;
         recommendations?: Array<{
-          country?: string;
-          city?: string;
+          cityId?: string;
           reason?: string;
-          emoji?: string;
-          longitude?: number;
-          latitude?: number;
         }>;
       }
 
       const parsed = parseJsonObject<GuideJson>(response.text);
-      const recs = Array.isArray(parsed?.recommendations)
-        ? parsed.recommendations.slice(0, 3).map((item) => ({
-            country: sanitizeText(item.country, 80),
-            city: sanitizeText(item.city, 80),
-            reason: sanitizeText(item.reason, 260),
-            emoji: sanitizeText(item.emoji, 12) || '🌍',
-            longitude:
-              typeof item.longitude === 'number' && Number.isFinite(item.longitude)
-                ? Math.max(-180, Math.min(180, item.longitude))
-                : 0,
-            latitude:
-              typeof item.latitude === 'number' && Number.isFinite(item.latitude)
-                ? Math.max(-90, Math.min(90, item.latitude))
-                : 20,
-          }))
-        : [];
+      const validRecs: Array<{ cityId: string; reason: string }> = [];
+      const seen = new Set<string>();
 
-      if (recs.length !== 3 || recs.some((r) => !r.country || !r.city || !r.reason)) {
-        res.status(502).json({
-          error: 'ბოდიში, პასუხი ვერ მივიღე. სცადე თავიდან.',
-          details: `Invalid guide JSON format from model (${(response.text || '').slice(0, 140)})`,
-        });
-        return;
+      if (Array.isArray(parsed?.recommendations)) {
+        for (const item of parsed.recommendations) {
+          const key = sanitizeText(item.cityId, 60).toLowerCase();
+          const matched = allowedMap.get(key);
+          const reason = sanitizeText(item.reason, 260);
+          if (matched && reason && !seen.has(matched.cityId)) {
+            seen.add(matched.cityId);
+            validRecs.push({ cityId: matched.cityId, reason });
+            if (validRecs.length === 3) break;
+          }
+        }
+      }
+
+      if (validRecs.length < 3) {
+        const fb = buildFallbackPayload(parsed?.month, parsed?.duration);
+        for (const item of fb.recommendations) {
+          if (validRecs.length === 3) break;
+          if (!seen.has(item.cityId)) {
+            seen.add(item.cityId);
+            validRecs.push(item);
+          }
+        }
       }
 
       res.json({
         month: sanitizeText(parsed?.month, 60) || monthAndDuration,
-        duration: sanitizeText(parsed?.duration, 60) || 'მოქნილი',
-        recommendations: recs,
+        duration: sanitizeText(parsed?.duration, 60) || 'Flexible',
+        recommendations: validRecs.slice(0, 3),
       });
     } catch (err) {
-      console.error('Guide recommend error:', err);
-      res.status(502).json({
-        error: 'ბოდიში, პასუხი ვერ მივიღე. სცადე თავიდან.',
-        details: extractErrorDetails(err),
-      });
+      console.error('Guide recommend error, using validated local fallback:', err);
+      res.json(buildFallbackPayload());
     }
   });
 
@@ -302,7 +380,7 @@ async function startServer() {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'სერვერზე GEMINI_API_KEY კონფიგურირებული არ არის.',
+        error: "I'm sorry, I didn't quite catch that. Could you try again?",
         details: 'Missing process.env.GEMINI_API_KEY on server',
       });
       return;
@@ -311,19 +389,20 @@ async function startServer() {
     const body = req.body as Record<string, unknown> | undefined;
     const rawDestination = sanitizeText(body?.destination, 240);
     if (!rawDestination) {
-      res.status(400).json({ error: 'გთხოვ, მიუთითე ქვეყანა და ქალაქი.' });
+      res.status(400).json({ error: 'Please enter a country and city.' });
       return;
     }
 
     const prompt = [
       `Traveler wrote: "${rawDestination}"`,
-      'Extract the travel destination in Georgian:',
-      '- country: Country name in Georgian nominative case (e.g. "იტალია")',
-      '- city: City name in Georgian nominative case (e.g. "რომი"; if only a country was given, choose its most iconic tourist city)',
-      '- month: Month in Georgian if mentioned, otherwise ""',
-      '- duration: Duration in Georgian if mentioned, otherwise ""',
+      'Extract the travel destination in English:',
+      '- country: Country name in English (e.g. "Italy")',
+      '- city: City name in English (e.g. "Rome"; if only a country was given, choose its most iconic tourist city)',
+      '- month: Month in English if mentioned, otherwise ""',
+      '- duration: Duration in English if mentioned, otherwise ""',
       '- longitude: Approximate longitude (-180 to 180)',
-      '- reply: A warm 2-sentence Georgian greeting confirming the destination is added to their trip plan and inviting their travel questions.',
+      '- latitude: Approximate latitude (-90 to 90)',
+      '- reply: A warm 1-2 sentence English confirmation acknowledging the destination.',
     ].join('\n');
 
     try {
@@ -343,9 +422,10 @@ async function startServer() {
                 month: { type: Type.STRING },
                 duration: { type: Type.STRING },
                 longitude: { type: Type.NUMBER },
+                latitude: { type: Type.NUMBER },
                 reply: { type: Type.STRING },
               },
-              required: ['country', 'city', 'month', 'duration', 'longitude', 'reply'],
+              required: ['country', 'city', 'month', 'duration', 'longitude', 'latitude', 'reply'],
             },
           },
         })
@@ -357,6 +437,7 @@ async function startServer() {
         month?: string;
         duration?: string;
         longitude?: number;
+        latitude?: number;
         reply?: string;
       }
 
@@ -365,13 +446,11 @@ async function startServer() {
       const city = sanitizeText(parsed?.city, 80);
       const reply =
         sanitizeText(parsed?.reply, 600) ||
-        (country && city
-          ? `შესანიშნავი არჩევანია! ${city} (${country}) უკვე შენს მოგზაურობის გეგმაში დავამატე. რით შემიძლია დაგეხმარო? ✈️`
-          : '');
+        'Wonderful choice. How can I help you prepare for this trip?';
 
-      if (!country || !city || !reply) {
+      if (!country || !city) {
         res.status(502).json({
-          error: 'ბოდიში, პასუხი ვერ მივიღე. სცადე თავიდან.',
+          error: "I'm sorry, I didn't quite catch that. Could you try again?",
           details: `Invalid destination JSON format from model (${(response.text || '').slice(0, 140)})`,
         });
         return;
@@ -386,12 +465,16 @@ async function startServer() {
           typeof parsed?.longitude === 'number' && Number.isFinite(parsed.longitude)
             ? Math.max(-180, Math.min(180, parsed.longitude))
             : 0,
+        latitude:
+          typeof parsed?.latitude === 'number' && Number.isFinite(parsed.latitude)
+            ? Math.max(-90, Math.min(90, parsed.latitude))
+            : 25,
         reply,
       });
     } catch (err) {
       console.error('Consultant destination error:', err);
       res.status(502).json({
-        error: 'ბოდიში, პასუხი ვერ მივიღე. სცადე თავიდან.',
+        error: "I'm sorry, I didn't quite catch that. Could you try again?",
         details: extractErrorDetails(err),
       });
     }
@@ -402,7 +485,7 @@ async function startServer() {
     const ai = getAiClient();
     if (!ai) {
       res.status(503).json({
-        error: 'სერვერზე GEMINI_API_KEY კონფიგურირებული არ არის.',
+        error: "I'm sorry, I didn't quite catch that. Could you try again?",
         details: 'Missing process.env.GEMINI_API_KEY on server',
       });
       return;
@@ -411,7 +494,7 @@ async function startServer() {
     const body = req.body as Record<string, unknown> | undefined;
     const message = sanitizeText(body?.message, 1000);
     if (!message) {
-      res.status(400).json({ error: 'გთხოვ, ჩაწერე შეკითხვა.' });
+      res.status(400).json({ error: 'Please type a question.' });
       return;
     }
 
@@ -443,8 +526,7 @@ async function startServer() {
       const reply = sanitizeText(response.text, 1500);
       if (!reply) {
         res.json({
-          reply:
-            'უკაცრავად, პასუხი ვერ ჩამოყალიბდა. გთხოვ, კიდევ ერთხელ მკითხო ან ცოტა განავრცო შენი შეკითხვა! ✉️',
+          reply: "I'm sorry, I didn't quite catch that. Could you try again?",
         });
         return;
       }
@@ -453,56 +535,38 @@ async function startServer() {
     } catch (err) {
       console.error('Consultant chat error:', err);
       res.status(502).json({
-        error: 'ბოდიში, პასუხი ვერ მივიღე. სცადე თავიდან.',
+        error: "I'm sorry, I didn't quite catch that. Could you try again?",
         details: extractErrorDetails(err),
       });
     }
   });
 
-  // 4. Discover generated Qwen3-TTS voice files placed in public/audio/voices/
-  app.get('/api/audio/voices-manifest', (_req: Request, res: Response) => {
-    const candidates = [
-      path.resolve(process.cwd(), 'public', 'audio', 'voices'),
-      path.resolve(process.cwd(), 'dist', 'audio', 'voices'),
-    ];
-    const allowedExt = new Set(['.wav', '.mp3', '.ogg', '.m4a', '.webm']);
-    const files = new Set<string>();
-    for (const dir of candidates) {
-      try {
-        if (fs.existsSync(dir)) {
-          for (const entry of fs.readdirSync(dir)) {
-            if (allowedExt.has(path.extname(entry).toLowerCase())) {
-              files.add(entry);
-            }
-          }
-        }
-      } catch {
-        // Ignore directory read failures
-      }
+  // 4. Gemini TTS endpoint ONLY for Consultant's free-form dynamic AI replies
+  const geminiTtsCache = new Map<string, Buffer>();
+
+  app.post('/api/audio/gemini-tts', async (req: Request, res: Response) => {
+    const ttsAi = getTtsClient();
+    if (!ttsAi) {
+      res.status(503).json({ error: 'Missing process.env.GEMINI_API_KEY on server' });
+      return;
     }
-    res.json({ files: Array.from(files) });
-  });
 
-  // 5. Optional on-demand Qwen3-TTS synthesis for dynamic Gemini chat replies or uncached lines
-  const qwenTtsCache = new Map<string, Buffer>();
-  let qwenQuotaCooldownUntil = 0;
-
-  app.post('/api/audio/qwen-tts', async (req: Request, res: Response) => {
-    const characterId = req.body?.characterId === 'guide' ? 'guide' : req.body?.characterId === 'consultant' ? 'consultant' : null;
+    const characterId = req.body?.characterId === 'guide' ? 'guide' : 'consultant';
     const rawText = typeof req.body?.text === 'string' ? req.body.text : '';
     const cleanText = rawText
       .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
       .replace(/\s+/g, ' ')
       .trim()
-      .slice(0, 480);
+      .slice(0, 700);
 
-    if (!characterId || !cleanText) {
-      res.status(400).json({ ok: false, error: 'Missing characterId or text' });
+    if (!cleanText) {
+      res.status(400).json({ error: 'Missing text for speech synthesis' });
       return;
     }
 
-    const cacheKey = `${characterId}|${cleanText}`;
-    const cached = qwenTtsCache.get(cacheKey);
+    const voiceName = GEMINI_TTS_VOICES[characterId];
+    const cacheKey = `${voiceName}|${cleanText}`;
+    const cached = geminiTtsCache.get(cacheKey);
     if (cached) {
       res.setHeader('Content-Type', 'audio/wav');
       res.setHeader('Cache-Control', 'public, max-age=3600');
@@ -510,75 +574,56 @@ async function startServer() {
       return;
     }
 
-    if (Date.now() < qwenQuotaCooldownUntil) {
-      res.json({ ok: false, reason: 'quota_cooldown' });
-      return;
-    }
-
-    const profile = SPEAKER_PROFILES[characterId];
-    const hfToken = process.env.HF_TOKEN || process.env.HUGGINGFACE_TOKEN || '';
-    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    if (hfToken) headers['Authorization'] = `Bearer ${hfToken}`;
-
     try {
-      const sessionHash = Math.random().toString(36).slice(2, 12);
-      const joinRes = await fetch('https://qwen-qwen3-tts.hf.space/gradio_api/queue/join', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          data: [cleanText, profile.qwenLanguage, profile.qwenSpeaker, profile.instruct, profile.qwenModelSize],
-          event_data: null,
-          fn_index: 2,
-          trigger_id: 1,
-          session_hash: sessionHash,
+      const response = await withTimeout(
+        ttsAi.models.generateContent({
+          model: GEMINI_TTS_MODEL_ID,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  text: `Speak warmly, clearly, and naturally in English as a helpful travel consultant:\n${cleanText}`,
+                },
+              ],
+            },
+          ],
+          config: {
+            responseModalities: ['AUDIO'],
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: { voiceName },
+              },
+            },
+          },
         }),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!joinRes.ok) {
-        res.json({ ok: false, reason: `join_${joinRes.status}` });
-        return;
-      }
-
-      const dataRes = await fetch(
-        `https://qwen-qwen3-tts.hf.space/gradio_api/queue/data?session_hash=${encodeURIComponent(sessionHash)}`,
-        { headers: hfToken ? { Authorization: `Bearer ${hfToken}` } : undefined, signal: AbortSignal.timeout(25000) }
+        14000
       );
-      const sseText = await dataRes.text();
 
-      if (sseText.includes('ZeroGPU quota exceeded')) {
-        qwenQuotaCooldownUntil = Date.now() + 5 * 60 * 1000;
-        res.json({ ok: false, reason: 'quota_exceeded' });
+      const inlineData = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+      const b64 = inlineData?.data;
+      if (!b64) {
+        res.status(502).json({ error: 'Gemini TTS returned no audio data' });
         return;
       }
 
-      const urlMatch = sseText.match(/"url"\s*:\s*"([^"]+\.wav[^"]*)"/);
-      if (!urlMatch?.[1]) {
-        res.json({ ok: false, reason: 'no_audio_url' });
-        return;
-      }
-
-      const audioRes = await fetch(urlMatch[1], {
-        headers: hfToken ? { Authorization: `Bearer ${hfToken}` } : undefined,
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!audioRes.ok) {
-        res.json({ ok: false, reason: `file_${audioRes.status}` });
-        return;
-      }
-
-      const wavBuffer = Buffer.from(await audioRes.arrayBuffer());
+      const wavBuffer = Buffer.from(b64, 'base64');
       if (wavBuffer.length > 44) {
-        if (qwenTtsCache.size > 60) {
-          const oldest = qwenTtsCache.keys().next().value;
-          if (oldest) qwenTtsCache.delete(oldest);
+        if (geminiTtsCache.size >= 60) {
+          const oldest = geminiTtsCache.keys().next().value;
+          if (oldest) geminiTtsCache.delete(oldest);
         }
-        qwenTtsCache.set(cacheKey, wavBuffer);
+        geminiTtsCache.set(cacheKey, wavBuffer);
       }
 
-      res.setHeader('Content-Type', 'audio/wav');
+      res.setHeader('Content-Type', inlineData?.mimeType || 'audio/wav');
       res.send(wavBuffer);
-    } catch {
-      res.json({ ok: false, reason: 'tts_timeout_or_network' });
+    } catch (err) {
+      console.error('Gemini TTS error:', err);
+      res.status(502).json({
+        error: 'Gemini TTS synthesis failed',
+        details: extractErrorDetails(err),
+      });
     }
   });
 
