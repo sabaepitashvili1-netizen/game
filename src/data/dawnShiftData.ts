@@ -124,6 +124,7 @@ export const FALLBACK_DATASET: EarthVoyageDataset = {
     { id: 'cape-town', code: 'CPT', name: 'Cape Town', nameKa: 'კეიპტაუნი', country: 'South Africa', countryKa: 'სამხრეთ აფრიკა', timeZone: 'Africa/Johannesburg', lat: -33.9249, lng: 18.4241 },
     { id: 'delhi', code: 'DEL', name: 'New Delhi', nameKa: 'ნიუ-დელი', country: 'India', countryKa: 'ინდოეთი', timeZone: 'Asia/Kolkata', lat: 28.6139, lng: 77.209 },
     { id: 'doha', code: 'DOH', name: 'Doha', nameKa: 'დოჰა', country: 'Qatar', countryKa: 'კატარი', timeZone: 'Asia/Qatar', lat: 25.2854, lng: 51.531 },
+    { id: 'frankfurt', code: 'FRA', name: 'Frankfurt', nameKa: 'ფრანკფურტი', country: 'Germany', countryKa: 'გერმანია', timeZone: 'Europe/Berlin', lat: 50.1109, lng: 8.6821 },
     { id: 'yerevan', code: 'EVN', name: 'Yerevan', nameKa: 'ერევანი', country: 'Armenia', countryKa: 'სომხეთი', timeZone: 'Asia/Yerevan', lat: 40.1872, lng: 44.5152 },
   ],
   destinations: [
@@ -132,99 +133,99 @@ export const FALLBACK_DATASET: EarthVoyageDataset = {
       cityName: 'Tokyo',
       cityNameKa: 'ტოკიო',
       code: 'HND',
-      photo: 'images/tokyo.webp',
+      photo: 'tokyo.webp',
       tagline: 'Neon nights, cherry blossoms & ancient shrines',
       taglineKa: 'ნეონის ღამეები, საკურა და უძველესი ტაძრები',
       palette: { accent: '#ff3d81', accentHover: '#ff5d96', accentSoft: 'rgba(255, 61, 129, 0.22)', bgStart: '#1f1147', bgEnd: '#0b0b2a', overlayTint: 'rgba(255, 61, 129, 0.24)' },
     },
     {
-      cityId: 'paris',
-      cityName: 'Paris',
-      cityNameKa: 'პარიზი',
-      code: 'CDG',
-      photo: 'images/paris.webp',
-      tagline: 'Golden boulevards, art museums & riverside cafés',
-      taglineKa: 'ოქროსფერი ბულვარები, მუზეუმები და კაფეები',
+      cityId: 'dubai',
+      cityName: 'Dubai',
+      cityNameKa: 'დუბაი',
+      code: 'DXB',
+      photo: 'dubai.webp',
+      tagline: 'Golden dunes, futuristic skyline & desert sunsets',
+      taglineKa: 'ოქროს დიუნები, ცათამბჯენები და უდაბნოს დაისი',
       palette: { accent: '#ff8a3d', accentHover: '#ffa15e', accentSoft: 'rgba(255, 138, 61, 0.22)', bgStart: '#2d153e', bgEnd: '#120d36', overlayTint: 'rgba(255, 138, 61, 0.24)' },
-    },
-    {
-      cityId: 'rome',
-      cityName: 'Rome',
-      cityNameKa: 'რომი',
-      code: 'FCO',
-      photo: 'images/rome.webp',
-      tagline: 'Sun-drenched piazzas, ancient ruins & espresso',
-      taglineKa: 'მზიანი მოედნები, ანტიკური ნანგრევები და ესპრესო',
-      palette: { accent: '#f59e0b', accentHover: '#fbbf24', accentSoft: 'rgba(245, 158, 11, 0.22)', bgStart: '#36192f', bgEnd: '#160c2b', overlayTint: 'rgba(245, 158, 11, 0.22)' },
-    },
-    {
-      cityId: 'barcelona',
-      cityName: 'Barcelona',
-      cityNameKa: 'ბარსელონა',
-      code: 'BCN',
-      photo: 'images/barcelona.webp',
-      tagline: 'Mediterranean beaches, Gaudí mosaics & tapas',
-      taglineKa: 'ხმელთაშუა ზღვის პლაჟები, გაუდი და ტაპასი',
-      palette: { accent: '#ff6270', accentHover: '#ff7e8a', accentSoft: 'rgba(255, 98, 112, 0.22)', bgStart: '#311542', bgEnd: '#120c31', overlayTint: 'rgba(255, 98, 112, 0.24)' },
-    },
-    {
-      cityId: 'lisbon',
-      cityName: 'Lisbon',
-      cityNameKa: 'ლისაბონი',
-      code: 'LIS',
-      photo: 'images/lisbon.webp',
-      tagline: 'Pastel trams, Atlantic miradouros & fado melodies',
-      taglineKa: 'ყვითელი ტრამვაი, ატლანტიკის ხედები და ფადო',
-      palette: { accent: '#2ee6d6', accentHover: '#5ff0e3', accentSoft: 'rgba(46, 230, 214, 0.2)', bgStart: '#142c4d', bgEnd: '#0b0b2a', overlayTint: 'rgba(46, 230, 214, 0.2)' },
-    },
-    {
-      cityId: 'santorini',
-      cityName: 'Santorini',
-      cityNameKa: 'სანტორინი',
-      code: 'JTR',
-      photo: 'images/santorini.webp',
-      tagline: 'Whitewashed cliffs, Aegean sunsets & caldera views',
-      taglineKa: 'თეთრი კლდეები, ეგეოსის მზის ჩასვლა და ზღვა',
-      palette: { accent: '#38bdf8', accentHover: '#60ccfa', accentSoft: 'rgba(56, 189, 248, 0.22)', bgStart: '#122952', bgEnd: '#0b0d2c', overlayTint: 'rgba(56, 189, 248, 0.22)' },
     },
     {
       cityId: 'new-york',
       cityName: 'New York',
       cityNameKa: 'ნიუ-იორკი',
       code: 'JFK',
-      photo: 'images/new-york.webp',
+      photo: 'new-york.webp',
       tagline: 'Skyline rooftops, Broadway lights & vibrant streets',
       taglineKa: 'ცათამბჯენები, ბროდვეი და ენერგიული ქუჩები',
       palette: { accent: '#a855f7', accentHover: '#bc75fa', accentSoft: 'rgba(168, 85, 247, 0.24)', bgStart: '#22144f', bgEnd: '#0b0b2a', overlayTint: 'rgba(168, 85, 247, 0.24)' },
     },
     {
-      cityId: 'bali',
-      cityName: 'Bali',
-      cityNameKa: 'ბალი',
-      code: 'DPS',
-      photo: 'images/bali.webp',
-      tagline: 'Emerald rice terraces, surf breaks & ocean temples',
-      taglineKa: 'მწვანე ტერასები, სერფინგი და ტროპიკული სიმშვიდე',
+      cityId: 'london',
+      cityName: 'London',
+      cityNameKa: 'ლონდონი',
+      code: 'LHR',
+      photo: 'london.webp',
+      tagline: 'Riverside bridges, royal parks & cozy tea rooms',
+      taglineKa: 'თემზის ხიდები, სამეფო პარკები და მყუდრო კაფეები',
+      palette: { accent: '#38bdf8', accentHover: '#60ccfa', accentSoft: 'rgba(56, 189, 248, 0.22)', bgStart: '#122952', bgEnd: '#0b0d2c', overlayTint: 'rgba(56, 189, 248, 0.22)' },
+    },
+    {
+      cityId: 'bangkok',
+      cityName: 'Bangkok',
+      cityNameKa: 'ბანგკოკი',
+      code: 'BKK',
+      photo: 'bangkok.webp',
+      tagline: 'Golden temples, floating markets & vibrant street food',
+      taglineKa: 'ოქროს ტაძრები, მდინარის ბაზრები და ქუჩის კულინარია',
+      palette: { accent: '#f59e0b', accentHover: '#fbbf24', accentSoft: 'rgba(245, 158, 11, 0.22)', bgStart: '#36192f', bgEnd: '#160c2b', overlayTint: 'rgba(245, 158, 11, 0.22)' },
+    },
+    {
+      cityId: 'istanbul',
+      cityName: 'Istanbul',
+      cityNameKa: 'სტამბოლი',
+      code: 'IST',
+      photo: 'istanbul.webp',
+      tagline: 'Bosphorus ferries, historic bazaars & rooftop tea',
+      taglineKa: 'ბოსფორის ბორნები, ბაზრები და მყუდრო ტერასები',
+      palette: { accent: '#ff6270', accentHover: '#ff7e8a', accentSoft: 'rgba(255, 98, 112, 0.22)', bgStart: '#311542', bgEnd: '#120c31', overlayTint: 'rgba(255, 98, 112, 0.24)' },
+    },
+    {
+      cityId: 'singapore',
+      cityName: 'Singapore',
+      cityNameKa: 'სინგაპური',
+      code: 'SIN',
+      photo: 'singapore.webp',
+      tagline: 'Supertree gardens, marina lights & hawker feasts',
+      taglineKa: 'მომავლის ბაღები, სანაპიროს ნათება და გურმანული კულინარია',
       palette: { accent: '#10b981', accentHover: '#34d399', accentSoft: 'rgba(16, 185, 129, 0.22)', bgStart: '#0e2d3b', bgEnd: '#091129', overlayTint: 'rgba(16, 185, 129, 0.22)' },
     },
     {
-      cityId: 'marrakech',
-      cityName: 'Marrakech',
-      cityNameKa: 'მარაკეში',
-      code: 'RAK',
-      photo: 'images/marrakech.webp',
-      tagline: 'Terracotta riads, spice souks & desert twilight',
-      taglineKa: 'ტერაკოტის რიადები, სანელებლების ბაზრები და დაისი',
+      cityId: 'sydney',
+      cityName: 'Sydney',
+      cityNameKa: 'სიდნეი',
+      code: 'SYD',
+      photo: 'sydney.webp',
+      tagline: 'Harbour sails, golden surf beaches & coastal walks',
+      taglineKa: 'ნავსადგურის იალქნები, ოკეანის პლაჟები და სანაპირო ბილიკები',
+      palette: { accent: '#2ee6d6', accentHover: '#5ff0e3', accentSoft: 'rgba(46, 230, 214, 0.2)', bgStart: '#142c4d', bgEnd: '#0b0b2a', overlayTint: 'rgba(46, 230, 214, 0.2)' },
+    },
+    {
+      cityId: 'los-angeles',
+      cityName: 'Los Angeles',
+      cityNameKa: 'ლოს-ანჯელესი',
+      code: 'LAX',
+      photo: 'los-angeles.webp',
+      tagline: 'Palm-lined boulevards, Pacific sunsets & canyon views',
+      taglineKa: 'პალმებიანი ბულვარები, ოკეანის დაისი და კანიონები',
       palette: { accent: '#fb7185', accentHover: '#fd8f9f', accentSoft: 'rgba(251, 113, 133, 0.22)', bgStart: '#3a1632', bgEnd: '#150b29', overlayTint: 'rgba(251, 113, 133, 0.22)' },
     },
     {
-      cityId: 'reykjavik',
-      cityName: 'Reykjavik',
-      cityNameKa: 'რეიკიავიკი',
-      code: 'KEF',
-      photo: 'images/reykjavik.webp',
-      tagline: 'Geothermal lagoons, volcanic ridges & northern lights',
-      taglineKa: 'თერმული ლაგუნები, ვულკანები და ჩრდილოეთის ციალი',
+      cityId: 'frankfurt',
+      cityName: 'Frankfurt',
+      cityNameKa: 'ფრანკფურტი',
+      code: 'FRA',
+      photo: 'frankfurt.webp',
+      tagline: 'Riverbank museums, half-timbered squares & European rail hub',
+      taglineKa: 'მდინარე მაინის მუზეუმები, ძველი მოედნები და ევროპული კავშირი',
       palette: { accent: '#22d3ee', accentHover: '#5ae0f5', accentSoft: 'rgba(34, 211, 238, 0.22)', bgStart: '#0f2847', bgEnd: '#090e26', overlayTint: 'rgba(34, 211, 238, 0.22)' },
     },
   ],
@@ -362,26 +363,26 @@ export function pickLocalFallbackRecommendations(
   const txt = (interests || '').toLowerCase();
   const reasonMap: Record<string, string> = {
     tokyo: 'Tokyo blends electric city life, world-class street food, and calm historic shrines.',
-    paris: 'Paris offers iconic riverside walks, effortless café culture, and timeless art.',
-    rome: 'Rome pairs sunlit ancient ruins with unforgettable pasta and cozy neighborhood squares.',
-    barcelona: 'Barcelona combines lively Mediterranean beaches, Gaudí architecture, and vibrant evenings.',
-    lisbon: 'Lisbon welcomes you with breezy Atlantic viewpoints, golden trams, and relaxed coastal charm.',
-    santorini: 'Santorini delivers dramatic caldera sunsets, bright cliffside paths, and tranquil sea views.',
+    dubai: 'Dubai pairs sun-drenched golden beaches with futuristic architecture and desert evenings.',
     'new-york': 'New York brings skyline views, diverse neighborhoods, and nonstop culinary energy.',
-    bali: 'Bali invites you to slow down amid lush rice terraces, warm beaches, and ocean breezes.',
-    marrakech: 'Marrakech enchants with colorful spice markets, tranquil courtyard riads, and desert sunsets.',
-    reykjavik: 'Reykjavik offers soothing geothermal lagoons, dramatic volcanic landscapes, and crisp air.',
+    london: 'London welcomes you with leafy royal parks, riverside walks, and timeless landmarks.',
+    bangkok: 'Bangkok shines with ornate temples, warm hospitality, and unforgettable street food.',
+    istanbul: 'Istanbul weaves Bosphorus sea breezes, vibrant bazaars, and centuries of culture.',
+    singapore: 'Singapore combines lush tropical gardens, waterfront views, and celebrated hawker dining.',
+    sydney: 'Sydney delivers sunlit harbour sails, iconic ocean beaches, and relaxed coastal charm.',
+    'los-angeles': 'Los Angeles offers palm-lined boulevards, Pacific sunsets, and scenic coastal hills.',
+    frankfurt: 'Frankfurt blends picturesque riverbanks, charming old squares, and effortless European access.',
   };
 
   let prioritized: string[] = [];
   if (txt.includes('beach') || txt.includes('sea') || txt.includes('relax')) {
-    prioritized = ['bali', 'santorini', 'barcelona', 'lisbon', 'marrakech'];
+    prioritized = ['sydney', 'dubai', 'los-angeles', 'bangkok', 'singapore'];
   } else if (txt.includes('mountain') || txt.includes('nature')) {
-    prioritized = ['reykjavik', 'bali', 'santorini', 'lisbon'];
+    prioritized = ['sydney', 'singapore', 'los-angeles', 'tokyo', 'istanbul'];
   } else if (txt.includes('food')) {
-    prioritized = ['tokyo', 'rome', 'paris', 'barcelona', 'marrakech'];
+    prioritized = ['tokyo', 'bangkok', 'istanbul', 'singapore', 'new-york'];
   } else {
-    prioritized = ['lisbon', 'tokyo', 'paris', 'rome', 'barcelona'];
+    prioritized = ['tokyo', 'london', 'istanbul', 'sydney', 'new-york'];
   }
 
   const validIds = new Set(destinations.map((d) => d.cityId));
@@ -403,6 +404,175 @@ export function pickLocalFallbackRecommendations(
       reasonMap[cityId] ||
       'A wonderful seasonal match tailored to your pace, sights, and travel style.',
   }));
+}
+
+// ============================================================================
+// TOUR OFFER PRICING MODEL (USD, SAMPLE DEMO PRICES)
+// ============================================================================
+
+export const CITY_COST_FACTORS: Record<string, number> = {
+  tokyo: 1.15,
+  dubai: 1.2,
+  'new-york': 1.35,
+  london: 1.3,
+  bangkok: 0.7,
+  istanbul: 0.75,
+  singapore: 1.1,
+  sydney: 1.15,
+  'los-angeles': 1.25,
+  frankfurt: 1.0,
+};
+
+export type TourPackageTier = 'essentials' | 'comfort' | 'premium';
+
+export interface TourPackageOffer {
+  id: TourPackageTier;
+  nameEn: string;
+  nameKa: string;
+  badgeKa: string;
+  distanceKm: number;
+  nights: number;
+  flightUsd: number;
+  hotelPerNightUsd: number;
+  hotelTotalUsd: number;
+  transferUsd: number;
+  totalUsd: number;
+  inclusionsKa: [string, string, string];
+  inclusionsEn: [string, string, string];
+}
+
+export function haversineDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLon = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.max(120, Math.round(R * c));
+}
+
+export function parseNightsFromDuration(durationText: string | undefined): number {
+  const m = String(durationText || '').match(/(\d+)/);
+  if (!m) return 5;
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n <= 0) return 5;
+  return Math.max(1, Math.min(30, Math.round(n)));
+}
+
+export function roundUsdTo5(amount: number): number {
+  return Math.max(5, Math.round(amount / 5) * 5);
+}
+
+export function buildTourPackageOffers(params: {
+  originLat: number;
+  originLng: number;
+  destLat: number;
+  destLng: number;
+  destCityId: string;
+  duration?: string;
+}): { distanceKm: number; nights: number; packages: TourPackageOffer[] } {
+  const distanceKm = haversineDistanceKm(
+    params.originLat,
+    params.originLng,
+    params.destLat,
+    params.destLng
+  );
+  const nights = parseNightsFromDuration(params.duration);
+  const factor = CITY_COST_FACTORS[(params.destCityId || '').toLowerCase()] ?? 1.0;
+  const rawFlight = 80 + distanceKm * 0.085;
+  const flightUsd = roundUsdTo5(rawFlight);
+
+  const specs: Array<{
+    id: TourPackageTier;
+    nameEn: string;
+    nameKa: string;
+    badgeKa: string;
+    baseHotel: number;
+    transferUsd: number;
+    inclusionsKa: [string, string, string];
+    inclusionsEn: [string, string, string];
+  }> = [
+    {
+      id: 'essentials',
+      nameEn: 'Essentials',
+      nameKa: 'Essentials · საბაზისო',
+      badgeKa: 'ეკონომიური',
+      baseHotel: 55,
+      transferUsd: 25,
+      inclusionsKa: [
+        'ორმხრივი ეკონომ ავიაბილეთი',
+        '3★ ბუტიკ სასტუმრო ცენტრთან ახლოს',
+        'სტანდარტული აეროპორტის შატლი',
+      ],
+      inclusionsEn: [
+        'Economy round-trip flight ticket',
+        '3-star boutique city hotel',
+        'Standard airport shuttle transfer',
+      ],
+    },
+    {
+      id: 'comfort',
+      nameEn: 'Comfort',
+      nameKa: 'Comfort · კომფორტი',
+      badgeKa: 'პოპულარული',
+      baseHotel: 95,
+      transferUsd: 40,
+      inclusionsKa: [
+        'პრიორიტეტული ადგილი და ბარგი',
+        '4★ სასტუმრო და დილის საუზმე',
+        'პირადი მსუბუქი მანქანით ტრანსფერი',
+      ],
+      inclusionsEn: [
+        'Priority cabin seat & checked bag',
+        '4-star central hotel with breakfast',
+        'Private sedan airport transfer',
+      ],
+    },
+    {
+      id: 'premium',
+      nameEn: 'Premium',
+      nameKa: 'Premium · პრემიუმი',
+      badgeKa: 'ლუქსი',
+      baseHotel: 180,
+      transferUsd: 80,
+      inclusionsKa: [
+        'ბიზნეს ლაუნჯი და მოქნილი ბილეთი',
+        '5★ პანორამული ლუქსი და სპა',
+        'VIP მძღოლით აეროპორტში დახვედრა',
+      ],
+      inclusionsEn: [
+        'Lounge access & flexible fare',
+        '5-star panoramic suite & spa',
+        'Chauffeur VIP airport pickup',
+      ],
+    },
+  ];
+
+  const packages: TourPackageOffer[] = specs.map((spec) => {
+    const rawHotelPerNight = spec.baseHotel * factor;
+    const hotelPerNightUsd = Math.round(rawHotelPerNight);
+    const hotelTotalUsd = Math.round(rawHotelPerNight * nights);
+    const totalUsd = roundUsdTo5(rawFlight + rawHotelPerNight * nights + spec.transferUsd);
+    return {
+      id: spec.id,
+      nameEn: spec.nameEn,
+      nameKa: spec.nameKa,
+      badgeKa: spec.badgeKa,
+      distanceKm,
+      nights,
+      flightUsd,
+      hotelPerNightUsd,
+      hotelTotalUsd,
+      transferUsd: spec.transferUsd,
+      totalUsd,
+      inclusionsKa: spec.inclusionsKa,
+      inclusionsEn: spec.inclusionsEn,
+    };
+  });
+
+  return { distanceKm, nights, packages };
 }
 
 // ============================================================================

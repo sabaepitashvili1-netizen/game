@@ -1,4 +1,4 @@
-export const VOICE_BASE_URL = 'PASTE_BASE_URL_HERE/';
+export const VOICE_BASE_URL: string = 'https://raw.githubusercontent.com/sabaepitashvili1-netizen/earthvoyage-voices/main/';
 export const USE_GEMINI_TTS_FOR_DYNAMIC = true;
 
 export type VoiceCharacterId = 'guide' | 'consultant';
@@ -81,6 +81,38 @@ export const VOICE_MANIFEST = {
     character: 'consultant',
     text: 'Thank you for visiting Earth Voyage. See you again soon!',
   },
+  nino_19: {
+    character: 'consultant',
+    text: 'Here is your trip offer. You can compare three packages and choose the one that suits you.',
+  },
+  nino_20: {
+    character: 'consultant',
+    text: 'Would you like to book this one, or shall I show you an alternative?',
+  },
+  nino_21: {
+    character: 'consultant',
+    text: 'No problem at all. Would you like new ideas, a different package, or shall we call it a day?',
+  },
+  nino_22: {
+    character: 'consultant',
+    text: 'One more thing. After your trip, you can turn your own photos into a free digital photo album book, and we can help you order it.',
+  },
+  nino_23: {
+    character: 'consultant',
+    text: 'Thank you for choosing Earth Voyage. Have a wonderful trip, and see you soon!',
+  },
+  nino_24: {
+    character: 'consultant',
+    text: "For this booking you'll need your passport, your ID card and a phone for the confirmation. Open your bag and take out what you need.",
+  },
+  nino_25: {
+    character: 'consultant',
+    text: "That's nice, but you won't need it for this booking. Let's put it back.",
+  },
+  nino_26: {
+    character: 'consultant',
+    text: "Great, you have everything. Let's fill in the details one by one.",
+  },
   guide_01: {
     character: 'guide',
     text: "Hey there! Welcome in. Not sure where to travel yet? No worries, that's exactly what I'm here for.",
@@ -125,11 +157,21 @@ export const VOICE_MANIFEST = {
     character: 'guide',
     text: "Have a great trip, and don't forget to send a postcard!",
   },
+  guide_12: {
+    character: 'guide',
+    text: "Safe travels! And don't forget to take lots of photos.",
+  },
 } as const satisfies Record<string, VoiceManifestEntry>;
 
 export type VoiceLineId = keyof typeof VOICE_MANIFEST;
 
-export const PRIORITY_VOICE_IDS: VoiceLineId[] = ['nino_01', 'guide_01'];
+export const PRIORITY_VOICE_IDS: VoiceLineId[] = [
+  'nino_01',
+  'guide_01',
+  'guide_02',
+  'nino_02',
+  'nino_03',
+];
 export const ALL_VOICE_IDS: VoiceLineId[] = Object.keys(VOICE_MANIFEST) as VoiceLineId[];
 
 export const GEMINI_TTS_MODEL_ID = 'gemini-3.8-flash-lite-tts';
@@ -137,3 +179,37 @@ export const GEMINI_TTS_VOICES: Record<VoiceCharacterId, string> = {
   consultant: 'Kore',
   guide: 'Puck',
 };
+
+// Optional short cue per character (e.g. "Say warmly: "); empty by default so the model reads only the line text.
+export const TTS_STYLE_CUE: Record<VoiceCharacterId, string> = {
+  consultant: '',
+  guide: '',
+};
+
+/**
+ * Strips emojis, markdown symbols, asterisks, quotes, and bracketed text before sending text to TTS.
+ */
+export function sanitizeTextForTts(rawText: string): string {
+  if (typeof rawText !== 'string') return '';
+  return rawText
+    // Convert markdown links [label](url) to label first
+    .replace(/\[([^\]]+)\]\((?:https?:\/\/|\/)[^)]*\)/gi, '$1')
+    // Strip bracketed stage directions / parentheticals / tags
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\{[^}]*\}/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    // Strip emojis, pictographs, variation selectors, ZWJ
+    .replace(/[\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2300}-\u{23FF}\u{2B00}-\u{2BFF}\u{FE00}-\u{FE0F}\u{200D}]/gu, ' ')
+    // Strip markdown list bullets at start of lines
+    .replace(/(^|\n)\s*[-*+•]+\s+/g, '$1')
+    // Strip markdown symbols, asterisks, backticks, underscores, tildes, hashes, pipes, double/smart quotes
+    .replace(/[*_`~#>|\\""“”„«»]/g, ' ')
+    // Strip stray single quotation marks not inside contractions (e.g. keep "I'm", strip "'hello'")
+    .replace(/(^|[^\p{L}\p{N}])['‘’]+|['‘’]+([^\p{L}\p{N}]|$)/gu, '$1 $2')
+    // Clean punctuation spacing and collapse whitespace
+    .replace(/\s+([.,!?;:])/g, '$1')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+

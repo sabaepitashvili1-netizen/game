@@ -4,6 +4,7 @@ import {
   USE_GEMINI_TTS_FOR_DYNAMIC as DEFAULT_USE_GEMINI_TTS_FOR_DYNAMIC,
   VOICE_BASE_URL as DEFAULT_VOICE_BASE_URL,
   VOICE_MANIFEST as DEFAULT_VOICE_MANIFEST,
+  sanitizeTextForTts,
   type VoiceCharacterId,
   type VoiceLineId,
   type VoiceManifestEntry,
@@ -27,6 +28,13 @@ export interface AudioSourceBinding {
 export interface VoicePlaybackCallbacks {
   onStart?: () => void;
   onEnd?: () => void;
+}
+
+export interface PreparedVoiceResult {
+  ready: boolean;
+  durationSec: number | null;
+  timedOut?: boolean;
+  play: (callbacks?: VoicePlaybackCallbacks) => boolean;
 }
 
 export interface VoiceDiagnosticEntry {
@@ -99,7 +107,7 @@ export class AudioManager {
 
   private buffers = new Map<string, AudioBuffer>();
 
-  // Hosted MP3 + Dynamic Gemini TTS voice state
+  // Hosted MP3/WAV + ZIP + Dynamic Gemini TTS voice state
   private rawVoiceBaseUrl = DEFAULT_VOICE_BASE_URL;
   private voiceBaseUrl = DEFAULT_VOICE_BASE_URL;
   private useGeminiTtsForDynamic = DEFAULT_USE_GEMINI_TTS_FOR_DYNAMIC;
@@ -108,10 +116,19 @@ export class AudioManager {
   private voiceFetchPromises = new Map<string, Promise<AudioBuffer | null>>();
   private failedVoiceIds = new Set<string>();
   private fallbackVoiceTargets = new Map<string, { url: string; allowCorsRouting: boolean }>();
+  private scannedVoiceUrls = new Map<string, string>();
+  private scannedSfxUrls = new Map<string, string[]>();
+  private localFilesByTarget = new Map<string, string>();
+  private invalidZipEntries = new Set<string>();
+  private localScanPromise: Promise<void> | null = null;
+  private localScanCompleted = false;
+  private repoScanPromise: Promise<void> | null = null;
+  private repoScanCompleted = false;
   private voiceDiagnostics: VoiceDiagnosticEntry[] = [];
   private voiceDiagnosticById = new Map<string, VoiceDiagnosticEntry>();
   private preloadingStarted = false;
   private unconfiguredLogged = false;
+  private pendingGestureQueue: Array<() => void> = [];
 
   private spatialPool: PooledSpatialEmitter[] = [];
   private uiPool: PooledUiEmitter[] = [];
@@ -120,6 +137,7 @@ export class AudioManager {
   private environmentalNodes: Array<{
     audio: any;
     zone: 'coastal' | 'palm' | 'neon' | 'journal' | 'music';
+    bufferKey: string;
     baseVolume: number;
   }> = [];
 
@@ -162,9 +180,11 @@ export class AudioManager {
   private activeBrowserSpeechToken = 0;
   private isBrowserSpeechSpeaking = false;
   private browserSpeechChar: VoiceCharacterId | 'traveler' | null = null;
+  private ttsQuotaExhausted = false;
 
   private onSettingsChangedCallbacks = new Set<() => void>();
   private onDiagnosticsChangedCallbacks = new Set<() => void>();
+  private onQuotaExhaustedCallbacks = new Set<(details: string) => void>();
 
   public isInitialized(): boolean {
     return this.initialized;
@@ -190,6 +210,29 @@ export class AudioManager {
   public onDiagnosticsChange(cb: () => void): () => void {
     this.onDiagnosticsChangedCallbacks.add(cb);
     return () => this.onDiagnosticsChangedCallbacks.delete(cb);
+  }
+
+  public isTtsQuotaExhausted(): boolean {
+    return this.ttsQuotaExhausted;
+  }
+
+  public onQuotaExhausted(cb: (details: string) => void): () => void {
+    this.onQuotaExhaustedCallbacks.add(cb);
+    return () => this.onQuotaExhaustedCallbacks.delete(cb);
+  }
+
+  private markQuotaExhausted(details: string): void {
+    const firstTime = !this.ttsQuotaExhausted;
+    this.ttsQuotaExhausted = true;
+    console.warn(`[Earth Voyage Voice] Gemini TTS quota exhausted; continuing in text-only mode. (${details})`);
+    if (firstTime) {
+      this.onQuotaExhaustedCallbacks.forEach((cb) => {
+        try {
+          cb(details);
+        } catch {}
+      });
+    }
+    this.emitDiagnostics();
   }
 
   private emitChange(): void {
@@ -277,13 +320,27 @@ export class AudioManager {
     this.bindings = bindings;
   }
 
-  public async ensureAudioContextRunning(source = 'gesture', waitMs = 250): Promise<boolean> {
+  private flushPendingGestureQueue(): void {
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    if (this.pendingGestureQueue.length === 0) return;
+    const tasks = this.pendingGestureQueue.splice(0, this.pendingGestureQueue.length);
+    for (const task of tasks) {
+      try {
+        task();
+      } catch {}
+    }
+  }
+
+  public async ensureAudioContextRunning(source = 'gesture', waitMs = 420): Promise<boolean> {
     if (!this.initialized && this.THREE && this.scene && this.camera) {
       this.initAudioGraph();
     }
     const ctx = this.ctx;
     if (!ctx) return false;
-    if (ctx.state === 'running') return true;
+    if (ctx.state === 'running') {
+      this.flushPendingGestureQueue();
+      return true;
+    }
 
     console.log(`[Earth Voyage Audio] Resuming AudioContext (${source}), current state: ${ctx.state}`);
     try {
@@ -294,6 +351,9 @@ export class AudioManager {
       console.log(`[Earth Voyage Audio] AudioContext state after resume (${source}): ${ctx.state}`);
     } catch (err) {
       console.error(`[Earth Voyage Audio] AudioContext.resume() failed (${source}):`, err);
+    }
+    if ((ctx.state as string) === 'running') {
+      this.flushPendingGestureQueue();
     }
     this.emitDiagnostics();
     return (ctx.state as string) === 'running';
@@ -315,11 +375,14 @@ export class AudioManager {
         void this.ctx.resume()
           .then(() => {
             console.log('[Earth Voyage Audio] AudioContext resumed -> state:', this.ctx?.state);
+            this.flushPendingGestureQueue();
             this.emitDiagnostics();
           })
           .catch((err) => {
             console.error('[Earth Voyage Audio] AudioContext.resume() rejected on unlockAndStart:', err);
           });
+      } else {
+        this.flushPendingGestureQueue();
       }
     }
 
@@ -339,11 +402,15 @@ export class AudioManager {
     }
     if (!mute && this.ctx && this.ctx.state !== 'running') {
       void this.ctx.resume()
-        .then(() => this.emitDiagnostics())
+        .then(() => {
+          this.flushPendingGestureQueue();
+          this.emitDiagnostics();
+        })
         .catch((err) => console.error('[Earth Voyage Audio] Failed to resume AudioContext on unmute:', err));
     }
     this.muted = mute;
     if (mute) {
+      this.pendingGestureQueue.length = 0;
       this.stopVoice();
       this.stopBrowserSpeech();
     }
@@ -374,10 +441,14 @@ export class AudioManager {
     if (this.ctx && this.masterGain && this.musicGain && this.sfxGain && this.voiceGain) {
       const now = this.ctx.currentTime;
       const masterTarget = this.muted ? 0 : this.volumes.master;
-      this.masterGain.gain.setTargetAtTime(masterTarget, now, 0.025);
-      this.musicGain.gain.setTargetAtTime(this.volumes.music * this.currentMusicDuck, now, 0.06);
-      this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, now, 0.025);
-      this.voiceGain.gain.setTargetAtTime(this.volumes.voice, now, 0.025);
+      this.masterGain.gain.cancelScheduledValues(now);
+      this.masterGain.gain.setTargetAtTime(masterTarget, now, 0.015);
+      this.musicGain.gain.cancelScheduledValues(now);
+      this.musicGain.gain.setTargetAtTime(this.volumes.music * this.currentMusicDuck, now, 0.04);
+      this.sfxGain.gain.cancelScheduledValues(now);
+      this.sfxGain.gain.setTargetAtTime(this.volumes.sfx, now, 0.015);
+      this.voiceGain.gain.cancelScheduledValues(now);
+      this.voiceGain.gain.setTargetAtTime(this.volumes.voice, now, 0.015);
     }
 
     // Sync active HTMLAudioElement fallbacks (direct volume when CORS prevents MediaElementSource routing)
@@ -577,7 +648,7 @@ export class AudioManager {
       anchor.add(audio);
       this.routeAudioToBus(audio, this.ambientGain, withReverb);
       audio.play();
-      this.environmentalNodes.push({ audio, zone, baseVolume });
+      this.environmentalNodes.push({ audio, zone, bufferKey, baseVolume });
     };
 
     // 1. Coastal Sunset Ocean Waves & Breeze through Open Storefront Doorway & Left Window
@@ -605,7 +676,7 @@ export class AudioManager {
       musicAudio.setVolume(0.55);
       this.routeAudioToBus(musicAudio, this.musicGain, false);
       musicAudio.play();
-      this.environmentalNodes.push({ audio: musicAudio, zone: 'music', baseVolume: 0.55 });
+      this.environmentalNodes.push({ audio: musicAudio, zone: 'music', bufferKey: 'music_tropical_lounge', baseVolume: 0.55 });
     }
   }
 
@@ -616,7 +687,7 @@ export class AudioManager {
       this.configurePositional(emitter, 1.85, 1.25, 12);
       emitter.setVolume(1.0);
       headObj.add(emitter);
-      this.routeAudioToBus(emitter, this.voiceGain, true);
+      this.routeAudioToBus(emitter, this.voiceGain, false);
       if (this.voiceAnalyser) {
         try {
           emitter.gain.connect(this.voiceAnalyser);
@@ -793,6 +864,19 @@ export class AudioManager {
     this.playUi('finale_chime', { volume: 0.68 });
   }
 
+  public playCutsceneEvent(event: 'van' | 'takeoff' | 'globe' | 'chime'): void {
+    if (!this.initialized || this.muted) return;
+    if (event === 'van') {
+      this.playUi('van_drive', { volume: 0.42 });
+    } else if (event === 'takeoff') {
+      this.playUi('plane_takeoff', { volume: 0.5 });
+    } else if (event === 'globe') {
+      this.playUi('globe_whoosh', { volume: 0.44 });
+    } else if (event === 'chime') {
+      this.playUi('finale_chime', { volume: 0.56 });
+    }
+  }
+
   public playGlobeSpin(): void {
     const now = performance.now();
     if (now - this.lastGlobeSpinTime < 350) return;
@@ -879,6 +963,8 @@ export class AudioManager {
       | 'popId'
       | 'popPassport'
       | 'popPhone'
+      | 'popWrong'
+      | 'putBack'
       | 'docOpen'
       | 'docClose'
       | 'docInvalid'
@@ -902,6 +988,12 @@ export class AudioManager {
         break;
       case 'popPhone':
         this.playSpatial('item_pop_phone', targetObjOrPos || { x: 0.55, y: 0.89, z: -1.73 }, { volume: 0.62 });
+        break;
+      case 'popWrong':
+        this.playSpatial('item_pop_card', targetObjOrPos || { x: -0.34, y: 1.02, z: -1.76 }, { volume: 0.36, playbackRate: 0.78 });
+        break;
+      case 'putBack':
+        this.playSpatial('doc_invalid', targetObjOrPos || { x: -0.44, y: 0.96, z: -1.84 }, { volume: 0.38, playbackRate: 1.1 });
         break;
       case 'docOpen':
         this.playUi('journal_open', { volume: 0.46 });
@@ -928,8 +1020,417 @@ export class AudioManager {
   // HOSTED MP3 VOICE SYSTEM + OPTIONAL GEMINI TTS FOR DYNAMIC REPLIES
   // =========================================================================
 
+  // =========================================================================
+  // EARTHVOYAGE-VOICES FOLDER & ZIP SCANNER + FILENAME EVENT MATCHING
+  // =========================================================================
+
+  private isAudioPayloadValid(raw: ArrayBuffer | Uint8Array): { valid: boolean; reason?: string } {
+    const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    if (bytes.byteLength < 1024) {
+      return { valid: false, reason: `Audio payload too small (${bytes.byteLength}B)` };
+    }
+    const isRiff =
+      bytes.length >= 44 &&
+      bytes[0] === 0x52 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x46 &&
+      bytes[3] === 0x46;
+    const checkStart = isRiff ? 44 : 0;
+    const slice = bytes.subarray(checkStart, Math.min(bytes.length, checkStart + 64));
+    let preview = '';
+    for (let i = 0; i < slice.length; i++) {
+      preview += String.fromCharCode(slice[i]);
+    }
+    const trimmed = preview.trimStart().toLowerCase();
+    if (
+      trimmed.startsWith('<!doctype') ||
+      trimmed.startsWith('<html') ||
+      trimmed.startsWith('<head') ||
+      trimmed.startsWith('{"error')
+    ) {
+      return {
+        valid: false,
+        reason: `Corrupt HTML/JSON payload (${bytes.byteLength}B) instead of audio`,
+      };
+    }
+    return { valid: true };
+  }
+
+  private resolveAudioFilenameTarget(
+    filename: string
+  ): { kind: 'voice'; id: string } | { kind: 'sfx'; keys: string[] } | null {
+    const base = filename.split('/').pop() || filename;
+    const stem = base.replace(/\.[a-z0-9]+$/i, '').trim().toLowerCase().replace(/[-\s]+/g, '_');
+    const rawStem = base.replace(/\.[a-z0-9]+$/i, '').trim().toLowerCase();
+
+    if (this.voiceManifest[rawStem]) {
+      return { kind: 'voice', id: rawStem };
+    }
+    if (this.voiceManifest[stem]) {
+      return { kind: 'voice', id: stem };
+    }
+
+    const voiceAliases: Record<string, string> = {
+      consultant_01: 'nino_01',
+      nino_welcome: 'nino_01',
+      consultant_welcome: 'nino_01',
+      nino_greeting: 'nino_01',
+      nino_ask_destination: 'nino_02',
+      nino_confirm: 'nino_03',
+      nino_help: 'nino_04',
+      nino_thinking: 'nino_05',
+      nino_retry: 'nino_06',
+      nino_followup: 'nino_07',
+      nino_start_booking: 'nino_08',
+      nino_bag: 'nino_09',
+      nino_id_done: 'nino_10',
+      nino_passport_done: 'nino_11',
+      nino_phone_done: 'nino_12',
+      nino_invalid: 'nino_13',
+      nino_stamp: 'nino_14',
+      nino_booked: 'nino_15',
+      booking_confirmed: 'nino_15',
+      nino_postcard: 'nino_16',
+      nino_journal: 'nino_17',
+      nino_goodbye: 'nino_18',
+      nino_offer: 'nino_19',
+      nino_alternative: 'nino_20',
+      nino_decline: 'nino_21',
+      nino_album: 'nino_22',
+      nino_farewell_trip: 'nino_23',
+      nino_docs_needed: 'nino_24',
+      nino_wrong_item: 'nino_25',
+      nino_all_items_out: 'nino_26',
+      luka_01: 'guide_01',
+      guide_welcome: 'guide_01',
+      guide_intro: 'guide_01',
+      guide_q1: 'guide_02',
+      guide_q2: 'guide_03',
+      guide_q3: 'guide_04',
+      guide_q4: 'guide_05',
+      guide_q5: 'guide_06',
+      guide_thinking: 'guide_07',
+      guide_results: 'guide_08',
+      guide_selected: 'guide_09',
+      guide_retry: 'guide_10',
+      guide_goodbye: 'guide_11',
+      guide_safe_travels: 'guide_12',
+    };
+    const mappedVoice = voiceAliases[stem] || voiceAliases[rawStem];
+    if (mappedVoice && this.voiceManifest[mappedVoice]) {
+      return { kind: 'voice', id: mappedVoice };
+    }
+
+    if (this.buffers.has(stem)) {
+      return { kind: 'sfx', keys: [stem] };
+    }
+
+    const sfxAliases: Record<string, string[]> = {
+      footstep: ['step_wood_0', 'step_wood_1', 'step_wood_2', 'step_wood_3'],
+      step_wood: ['step_wood_0', 'step_wood_1', 'step_wood_2', 'step_wood_3'],
+      step_rug: ['step_rug_0', 'step_rug_1', 'step_rug_2'],
+      door: ['door_chime'],
+      welcome_chime: ['door_chime'],
+      globe: ['globe_spin'],
+      ping: ['proximity_ping'],
+      click: ['ui_click'],
+      chip: ['ui_chip'],
+      send: ['chat_send'],
+      reply: ['chat_reply'],
+      error: ['chat_error'],
+      journal: ['journal_open'],
+      flip: ['page_flip'],
+      shutter: ['photo_shutter'],
+      camera: ['photo_shutter'],
+      sticker: ['sticker_pop'],
+      bag: ['bag_thud'],
+      backpack: ['bag_thud'],
+      zipper: ['zipper_slide'],
+      stamp: ['stamp_thump'],
+      fanfare: ['booking_fanfare'],
+      coffee: ['coffee_brew'],
+      gate: ['gate_unlock'],
+      tv: ['tv_switch'],
+      finale: ['finale_chime'],
+      waves: ['env_coastal_waves'],
+      ocean: ['env_coastal_waves'],
+      coastal: ['env_coastal_waves'],
+      palm: ['env_palm_rustle'],
+      wind: ['env_palm_rustle'],
+      neon: ['env_neon_hum'],
+      music: ['music_tropical_lounge'],
+      bgm: ['music_tropical_lounge'],
+      lounge: ['music_tropical_lounge'],
+      ambient: ['env_coastal_waves'],
+    };
+    if (sfxAliases[stem]) {
+      return { kind: 'sfx', keys: sfxAliases[stem] };
+    }
+
+    return null;
+  }
+
+  private hotSwapEnvironmentalBuffer(bufferKey: string, buf: AudioBuffer): void {
+    for (const node of this.environmentalNodes) {
+      if (node.bufferKey === bufferKey && node.audio) {
+        try {
+          const wasPlaying = node.audio.isPlaying;
+          if (wasPlaying) node.audio.stop();
+          node.audio.setBuffer(buf);
+          if (wasPlaying) node.audio.play();
+        } catch {}
+      }
+    }
+  }
+
+  private registerCustomSfxBuffer(keys: string[], buf: AudioBuffer): void {
+    for (const key of keys) {
+      this.buffers.set(key, buf);
+      if (key.startsWith('env_') || key.startsWith('music_')) {
+        this.hotSwapEnvironmentalBuffer(key, buf);
+      }
+    }
+  }
+
+  private parseGitHubRepoFromRawUrl(rawBaseUrl: string): {
+    owner: string;
+    repo: string;
+    branch: string;
+    subPath: string;
+  } | null {
+    const m = rawBaseUrl.match(
+      /^https?:\/\/raw\.githubusercontent\.com\/([^/]+)\/([^/]+)\/([^/]+)\/(.*)$/i
+    );
+    if (!m) return null;
+    return {
+      owner: m[1],
+      repo: m[2],
+      branch: m[3],
+      subPath: (m[4] || '').replace(/^\/+|\/+$/g, ''),
+    };
+  }
+
+  private async decodeExternalAudioBuffer(
+    label: string,
+    arrayBuffer: ArrayBuffer
+  ): Promise<AudioBuffer | null> {
+    if (!this.ctx) return null;
+    const check = this.isAudioPayloadValid(arrayBuffer);
+    if (!check.valid) {
+      console.warn(`[Earth Voyage Voice] Rejected "${label}": ${check.reason}`);
+      return null;
+    }
+    try {
+      return await this.decodeAudioBufferCompat(this.ctx, arrayBuffer);
+    } catch (err) {
+      console.warn(`[Earth Voyage Voice] decodeAudioData failed for "${label}":`, err);
+      return null;
+    }
+  }
+
+  private async unpackVoiceZipArchive(zipUrl: string): Promise<void> {
+    const JSZipCtor = typeof window !== 'undefined' ? (window as any).JSZip : null;
+    if (typeof JSZipCtor !== 'function') {
+      console.warn('[Earth Voyage Voice] JSZip unavailable; skipping archive unpack:', zipUrl);
+      return;
+    }
+
+    try {
+      console.log('[Earth Voyage Voice] Scanning voice ZIP archive:', zipUrl);
+      const res = await fetch(zipUrl);
+      if (!res.ok) {
+        console.warn(`[Earth Voyage Voice] ZIP fetch HTTP ${res.status}: ${zipUrl}`);
+        return;
+      }
+      const zipBuf = await res.arrayBuffer();
+      const zip = await JSZipCtor.loadAsync(zipBuf);
+      const entryNames = Object.keys(zip.files).filter(
+        (name) => !zip.files[name].dir && /\.(wav|mp3|ogg|m4a|webm)$/i.test(name)
+      );
+
+      console.log(`[Earth Voyage Voice] Found ${entryNames.length} audio entries in ${zipUrl}`);
+
+      for (const entryName of entryNames) {
+        const target = this.resolveAudioFilenameTarget(entryName);
+        if (!target) continue;
+
+        const rawBytes: Uint8Array = await zip.files[entryName].async('uint8array');
+        const check = this.isAudioPayloadValid(rawBytes);
+
+        if (!check.valid) {
+          if (target.kind === 'voice') {
+            this.invalidZipEntries.add(target.id);
+            const manifestEntry = this.voiceManifest[target.id];
+            this.upsertVoiceDiagnostic({
+              id: target.id,
+              character: manifestEntry?.character ?? 'unknown',
+              url: `${zipUrl}#${entryName}`,
+              requestedAt: new Date().toLocaleTimeString(),
+              httpStatus: '200 (ZIP entry invalid)',
+              contentType: 'audio/wav',
+              decodeResult: `${check.reason} — using live TTS fallback`,
+              playbackMethod: 'Gemini TTS fallback ready',
+              contextState: this.ctx?.state ?? 'not_started',
+              ok: false,
+            });
+          }
+          continue;
+        }
+
+        if (!this.ctx) continue;
+        try {
+          const decoded = await this.decodeAudioBufferCompat(
+            this.ctx,
+            rawBytes.buffer.slice(rawBytes.byteOffset, rawBytes.byteOffset + rawBytes.byteLength) as ArrayBuffer
+          );
+          if (target.kind === 'voice') {
+            if (!this.voiceBufferCache.has(target.id)) {
+              this.voiceBufferCache.set(target.id, decoded);
+            }
+            const manifestEntry = this.voiceManifest[target.id];
+            this.upsertVoiceDiagnostic({
+              id: target.id,
+              character: manifestEntry?.character ?? 'unknown',
+              url: `${zipUrl}#${entryName}`,
+              requestedAt: new Date().toLocaleTimeString(),
+              httpStatus: '200 (ZIP unpacked)',
+              contentType: 'audio/wav',
+              decodeResult: `success (${decoded.duration.toFixed(2)}s, ${decoded.sampleRate}Hz)`,
+              playbackMethod: '3D PositionalAudio',
+              contextState: this.ctx.state,
+              ok: true,
+            });
+          } else {
+            this.registerCustomSfxBuffer(target.keys, decoded);
+          }
+        } catch (decodeErr) {
+          console.warn(`[Earth Voyage Voice] Could not decode ZIP entry "${entryName}":`, decodeErr);
+        }
+      }
+    } catch (err) {
+      console.warn(`[Earth Voyage Voice] Failed reading ZIP "${zipUrl}":`, err);
+    }
+  }
+
+  private ensureLocalAudioScanned(): Promise<void> {
+    if (this.localScanPromise) return this.localScanPromise;
+    this.localScanPromise = (async () => {
+      try {
+        const localRes = await fetch('/api/audio/scan');
+        if (localRes.ok) {
+          const data = (await localRes.json()) as {
+            files?: Array<{ name: string; url: string; size: number }>;
+          };
+          for (const f of data.files || []) {
+            const target = this.resolveAudioFilenameTarget(f.name);
+            if (!target) continue;
+            if (target.kind === 'voice') {
+              this.localFilesByTarget.set(target.id, f.url);
+            } else {
+              void fetch(f.url)
+                .then((r) => (r.ok ? r.arrayBuffer() : null))
+                .then((ab) => (ab ? this.decodeExternalAudioBuffer(f.url, ab) : null))
+                .then((buf) => {
+                  if (buf) this.registerCustomSfxBuffer(target.keys, buf);
+                })
+                .catch(() => {});
+            }
+          }
+          console.log(
+            `[Earth Voyage Voice] Local /audio/voices scan found ${this.localFilesByTarget.size} matched voice files.`
+          );
+        }
+      } catch (err) {
+        console.warn('[Earth Voyage Voice] Local audio scan unavailable:', err);
+      } finally {
+        this.localScanCompleted = true;
+      }
+    })();
+    return this.localScanPromise;
+  }
+
+  public async scanAndLoadVoiceFolder(): Promise<void> {
+    if (this.repoScanPromise) return this.repoScanPromise;
+    this.repoScanPromise = (async () => {
+      // 1. Scan local /public/audio/voices/ files via backend directory listing (fast)
+      await this.ensureLocalAudioScanned();
+
+      // 2. Scan remote GitHub earthvoyage-voices folder/repo if VOICE_BASE_URL is configured
+      if (this.isVoiceBaseUrlConfigured()) {
+        const gh = this.parseGitHubRepoFromRawUrl(this.rawVoiceBaseUrl);
+        const zipUrls: string[] = [];
+
+        if (gh) {
+          try {
+            const ctrl = new AbortController();
+            const tid = window.setTimeout(() => ctrl.abort(), 5500);
+            const treeRes = await fetch(
+              `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${gh.branch}?recursive=1`,
+              { signal: ctrl.signal }
+            );
+            window.clearTimeout(tid);
+            if (treeRes.ok) {
+              const treeJson = (await treeRes.json()) as {
+                tree?: Array<{ type: string; path: string }>;
+              };
+              const blobs = (treeJson.tree || []).filter((x) => x.type === 'blob');
+              for (const item of blobs) {
+                if (gh.subPath && !item.path.startsWith(gh.subPath)) continue;
+                const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${gh.branch}/${item.path}`;
+                if (/\.zip$/i.test(item.path)) {
+                  zipUrls.push(rawUrl);
+                } else if (/\.(wav|mp3|ogg|m4a|webm)$/i.test(item.path)) {
+                  const target = this.resolveAudioFilenameTarget(item.path);
+                  if (!target) continue;
+                  if (target.kind === 'voice') {
+                    this.scannedVoiceUrls.set(target.id, rawUrl);
+                  } else {
+                    const existing = this.scannedSfxUrls.get(target.keys[0]) || [];
+                    existing.push(rawUrl);
+                    this.scannedSfxUrls.set(target.keys[0], existing);
+                    void fetch(rawUrl)
+                      .then((r) => (r.ok ? r.arrayBuffer() : null))
+                      .then((ab) => (ab ? this.decodeExternalAudioBuffer(rawUrl, ab) : null))
+                      .then((buf) => {
+                        if (buf) this.registerCustomSfxBuffer(target.keys, buf);
+                      })
+                      .catch(() => {});
+                  }
+                }
+              }
+              console.log(
+                `[Earth Voyage Voice] GitHub scan found ${this.scannedVoiceUrls.size} loose voices & ${zipUrls.length} ZIP pack(s).`
+              );
+            }
+          } catch (err) {
+            console.warn('[Earth Voyage Voice] GitHub tree scan skipped/fallback:', err);
+          }
+        }
+
+        if (zipUrls.length === 0) {
+          zipUrls.push(`${this.rawVoiceBaseUrl}earthvoyage-voice-pack.zip`);
+        }
+
+        for (const zUrl of zipUrls) {
+          await this.unpackVoiceZipArchive(zUrl);
+        }
+      }
+
+      this.repoScanCompleted = true;
+      this.emitDiagnostics();
+    })();
+    return this.repoScanPromise;
+  }
+
   private getVoiceFileUrl(id: string): string {
-    return `${this.rawVoiceBaseUrl}${encodeURIComponent(id)}.mp3`;
+    if (this.isVoiceBaseUrlConfigured()) {
+      return `${this.rawVoiceBaseUrl}${encodeURIComponent(id)}.mp3`;
+    }
+    return (
+      this.scannedVoiceUrls.get(id) ||
+      this.localFilesByTarget.get(id) ||
+      `${this.rawVoiceBaseUrl}${encodeURIComponent(id)}.mp3`
+    );
   }
 
   private upsertVoiceDiagnostic(entry: VoiceDiagnosticEntry): VoiceDiagnosticEntry {
@@ -977,28 +1478,69 @@ export class AudioManager {
     });
   }
 
-  private async fetchAndDecodeVoiceLine(id: string): Promise<AudioBuffer | null> {
+  private async tryFetchCandidateVoiceUrl(
+    id: string,
+    character: VoiceCharacterId | 'unknown',
+    url: string,
+    ctx: AudioContext,
+    diag: VoiceDiagnosticEntry,
+    signal?: AbortSignal
+  ): Promise<AudioBuffer | null> {
+    try {
+      const res = await fetch(url, signal ? { signal } : undefined);
+      const statusLabel = `${res.status}${res.statusText ? ' ' + res.statusText : ''}`;
+      const ctype = res.headers.get('content-type') || '(none)';
+      diag.url = url;
+      diag.httpStatus = statusLabel;
+      diag.contentType = ctype;
+      diag.contextState = ctx.state;
+      this.emitDiagnostics();
+
+      if (!res.ok) {
+        console.warn(`[Earth Voyage Voice] Recorded file HTTP ${res.status} for "${id}": ${url}`);
+        return null;
+      }
+      if (ctype.toLowerCase().includes('text/html')) {
+        console.warn(`[Earth Voyage Voice] Recorded file returned HTML for "${id}": ${url}`);
+        return null;
+      }
+
+      const arr = await res.arrayBuffer();
+      const check = this.isAudioPayloadValid(arr);
+      if (!check.valid) {
+        console.warn(`[Earth Voyage Voice] Invalid audio payload for "${id}" (${url}): ${check.reason}`);
+        diag.decodeResult = check.reason || 'Invalid audio payload';
+        return null;
+      }
+
+      const decoded = await this.decodeAudioBufferCompat(ctx, arr);
+      this.voiceBufferCache.set(id, decoded);
+      diag.decodeResult = `success (${decoded.duration.toFixed(2)}s, ${decoded.sampleRate}Hz)`;
+      diag.playbackMethod = '3D PositionalAudio';
+      diag.contextState = ctx.state;
+      diag.ok = true;
+      diag.character = character;
+      this.emitDiagnostics();
+      return decoded;
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[Earth Voyage Voice] Could not load/decode "${id}" (${url}), will try fallback: ${msg}`);
+        diag.decodeResult = msg;
+        this.emitDiagnostics();
+      }
+      return null;
+    }
+  }
+
+  private async fetchAndDecodeVoiceLine(
+    id: string,
+    signal?: AbortSignal
+  ): Promise<AudioBuffer | null> {
     const entry = this.voiceManifest[id];
     const character: VoiceCharacterId | 'unknown' = entry?.character ?? 'unknown';
     const url = this.getVoiceFileUrl(id);
     const nowTime = new Date().toLocaleTimeString();
-
-    if (!this.isVoiceBaseUrlConfigured()) {
-      const diag = this.upsertVoiceDiagnostic({
-        id,
-        character,
-        url,
-        requestedAt: nowTime,
-        httpStatus: 'Not fetched',
-        contentType: '—',
-        decodeResult: 'Error: VOICE_BASE_URL contains "PASTE_BASE_URL_HERE"',
-        playbackMethod: 'none',
-        contextState: this.ctx?.state ?? 'not_started',
-        ok: false,
-      });
-      console.error(`[Earth Voyage Voice] Cannot load "${id}" — VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE". Exact URL: ${diag.url}`);
-      return null;
-    }
 
     const cached = this.voiceBufferCache.get(id);
     if (cached) {
@@ -1008,47 +1550,27 @@ export class AudioManager {
         url,
         requestedAt: nowTime,
         httpStatus: '200 (cached)',
-        contentType: this.voiceDiagnosticById.get(id)?.contentType || 'audio/mpeg',
+        contentType: this.voiceDiagnosticById.get(id)?.contentType || 'audio/wav',
         decodeResult: `success (cached ${cached.duration.toFixed(2)}s)`,
         playbackMethod: '3D PositionalAudio',
         contextState: this.ctx?.state ?? 'not_started',
         ok: true,
       });
-      console.log(`[Earth Voyage Voice] Cache hit for "${id}" (${url}), AudioContext: ${this.ctx?.state}`);
       return cached;
     }
 
-    if (this.fallbackVoiceTargets.has(id)) {
-      return null;
-    }
+    const ctx = this.ctx;
+    if (!ctx) return null;
 
     const inflight = this.voiceFetchPromises.get(id);
     if (inflight) return inflight;
-
-    const ctx = this.ctx;
-    if (!ctx) {
-      console.error(`[Earth Voyage Voice] No AudioContext available when requesting "${id}" (${url})`);
-      this.upsertVoiceDiagnostic({
-        id,
-        character,
-        url,
-        requestedAt: nowTime,
-        httpStatus: 'Not fetched',
-        contentType: '—',
-        decodeResult: 'Error: AudioContext not created yet',
-        playbackMethod: 'none',
-        contextState: 'not_started',
-        ok: false,
-      });
-      return null;
-    }
 
     const diag = this.upsertVoiceDiagnostic({
       id,
       character,
       url,
       requestedAt: nowTime,
-      httpStatus: 'Fetching...',
+      httpStatus: 'Scanning...',
       contentType: '—',
       decodeResult: 'Pending...',
       playbackMethod: 'Pending...',
@@ -1057,62 +1579,82 @@ export class AudioManager {
     });
 
     const promise = (async () => {
-      let fetchSucceeded = false;
       try {
-        console.log(`[Earth Voyage Voice] Step 1/3 fetch(url) for "${id}": ${url} (AudioContext=${ctx.state})`);
-        const res = await fetch(url);
-        const statusLabel = `${res.status}${res.statusText ? ' ' + res.statusText : ''}`;
-        const ctype = res.headers.get('content-type') || '(none)';
-        diag.httpStatus = statusLabel;
-        diag.contentType = ctype;
-        diag.contextState = ctx.state;
-        this.emitDiagnostics();
+        const postScanImmediate = this.voiceBufferCache.get(id);
+        if (postScanImmediate) return postScanImmediate;
 
-        console.log(`[Earth Voyage Voice] Step 2/3 HTTP response for "${id}": status=${statusLabel}, content-type="${ctype}", url=${url}`);
+        // 1. Primary path: recorded MP3 from VOICE_BASE_URL first (per priority spec)
+        const candidates: string[] = [];
+        if (this.isVoiceBaseUrlConfigured()) {
+          candidates.push(`${this.rawVoiceBaseUrl}${encodeURIComponent(id)}.mp3`);
+        }
+        if (this.scannedVoiceUrls.has(id)) {
+          candidates.push(this.scannedVoiceUrls.get(id)!);
+        }
+        if (this.isVoiceBaseUrlConfigured()) {
+          candidates.push(`${this.rawVoiceBaseUrl}${encodeURIComponent(id)}.wav`);
+        }
 
-        if (!res.ok) {
-          const httpErr = new Error(`HTTP ${statusLabel} loading ${url}`);
-          diag.decodeResult = `Fetch failed: HTTP ${statusLabel}`;
-          diag.playbackMethod = 'none';
-          diag.ok = false;
+        const uniqueCandidates = [...new Set(candidates)];
+        for (const cand of uniqueCandidates) {
+          if (signal?.aborted) return null;
+          const hit = await this.tryFetchCandidateVoiceUrl(id, character, cand, ctx, diag, signal);
+          if (hit) return hit;
+        }
+        if (signal?.aborted) return null;
+
+        // 2. Fallback: local bundled file if present in /public/audio/voices/
+        await this.ensureLocalAudioScanned();
+        if (signal?.aborted) return null;
+        const localUrl = this.localFilesByTarget.get(id);
+        if (localUrl && !uniqueCandidates.includes(localUrl)) {
+          const localHit = await this.tryFetchCandidateVoiceUrl(
+            id,
+            character,
+            localUrl,
+            ctx,
+            diag,
+            signal
+          );
+          if (localHit) return localHit;
+        }
+
+        // 3. If remote ZIP/tree scan is still running, wait briefly (max 1.0s) for unpacked ZIP cache hit
+        if (!this.repoScanCompleted && !signal?.aborted) {
+          await Promise.race([
+            this.scanAndLoadVoiceFolder(),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1000)),
+          ]);
+          const postZipCached = this.voiceBufferCache.get(id);
+          if (postZipCached) {
+            diag.ok = true;
+            this.emitDiagnostics();
+            return postZipCached;
+          }
+          const lateUrl = this.scannedVoiceUrls.get(id);
+          if (lateUrl && !uniqueCandidates.includes(lateUrl) && !signal?.aborted) {
+            const lateHit = await this.tryFetchCandidateVoiceUrl(
+              id,
+              character,
+              lateUrl,
+              ctx,
+              diag,
+              signal
+            );
+            if (lateHit) return lateHit;
+          }
+        }
+
+        if (!signal?.aborted) {
           this.failedVoiceIds.add(id);
+          if (!this.invalidZipEntries.has(id)) {
+            diag.decodeResult = 'Recorded file unavailable — using Gemini TTS fallback';
+            diag.playbackMethod = 'Gemini TTS fallback ready';
+          }
+          diag.ok = false;
           this.emitDiagnostics();
-          console.error(`[Earth Voyage Voice] HTTP failure for "${id}" (${url}): ${httpErr.message}`);
-          return null;
+          console.warn(`[Earth Voyage Voice] Recorded file unavailable/invalid for "${id}", falling back to Gemini TTS.`);
         }
-
-        fetchSucceeded = true;
-        if (ctype.toLowerCase().includes('text/html')) {
-          console.error(`[Earth Voyage Voice] Unexpected content-type "${ctype}" (HTML) for "${id}" at exact URL: ${url}`);
-        }
-
-        const arr = await res.arrayBuffer();
-        console.log(`[Earth Voyage Voice] Step 3/3 decoding ${arr.byteLength} bytes for "${id}" (${url})...`);
-        const decoded = await this.decodeAudioBufferCompat(ctx, arr);
-        this.voiceBufferCache.set(id, decoded);
-
-        diag.decodeResult = `success (${decoded.duration.toFixed(2)}s, ${decoded.sampleRate}Hz)`;
-        diag.playbackMethod = '3D PositionalAudio';
-        diag.contextState = ctx.state;
-        diag.ok = true;
-        this.emitDiagnostics();
-        console.log(`[Earth Voyage Voice] Decoded "${id}" successfully (${decoded.duration.toFixed(2)}s): ${url}`);
-        return decoded;
-      } catch (err) {
-        const errMsg = err instanceof Error ? err.message : String(err);
-        diag.contextState = ctx.state;
-        if (!fetchSucceeded) {
-          diag.httpStatus = diag.httpStatus === 'Fetching...' ? 'Fetch error / CORS' : diag.httpStatus;
-          diag.decodeResult = `Fetch error: ${errMsg} (will try HTMLAudioElement fallback)`;
-        } else {
-          diag.decodeResult = `decodeAudioData error: ${errMsg} (will try HTMLAudioElement fallback)`;
-        }
-        diag.playbackMethod = 'HTMLAudioElement fallback ready';
-        diag.ok = false;
-        this.failedVoiceIds.add(id);
-        this.fallbackVoiceTargets.set(id, { url, allowCorsRouting: fetchSucceeded });
-        this.emitDiagnostics();
-        console.error(`[Earth Voyage Voice] Failed load/decode for "${id}" at exact URL "${url}":`, err);
         return null;
       } finally {
         this.voiceFetchPromises.delete(id);
@@ -1124,22 +1666,32 @@ export class AudioManager {
   }
 
   /**
-   * Preloads priority lines (nino_01 and guide_01) immediately after Start,
-   * then preloads the remaining manifest lines cleanly in the background.
+   * Prefetches a specific fixed voice line in the background (recorded MP3/WAV only)
+   * so upcoming quick-reply lines start instantaneously without consuming Gemini TTS quota.
+   */
+  public prefetchVoiceLine(id: VoiceLineId | string): void {
+    if (!this.voiceManifest[id]) return;
+    if (this.voiceBufferCache.has(id) || this.failedVoiceIds.has(id)) return;
+    if (!this.ctx) return;
+    void this.fetchAndDecodeVoiceLine(id).catch(() => null);
+  }
+
+  public hasCachedVoiceLine(id: VoiceLineId | string): boolean {
+    return this.voiceBufferCache.has(id);
+  }
+
+  /**
+   * Immediately preloads the entrance greeting and first lines of both characters right after Start,
+   * while scanning local/remote folders and remaining lines in the background.
    */
   public preloadVoicesOnStart(): void {
     if (this.preloadingStarted || !this.ctx) return;
-    if (!this.isVoiceBaseUrlConfigured()) {
-      if (!this.unconfiguredLogged) {
-        this.unconfiguredLogged = true;
-        console.error('[Earth Voyage Voice] VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE"; skipping background preload:', this.rawVoiceBaseUrl);
-      }
-      return;
-    }
     this.preloadingStarted = true;
-    console.log('[Earth Voyage Voice] Starting voice preload from:', this.rawVoiceBaseUrl);
 
     void (async () => {
+      void this.ensureLocalAudioScanned();
+      void this.scanAndLoadVoiceFolder();
+
       await Promise.allSettled(
         PRIORITY_VOICE_IDS.map((id) => this.fetchAndDecodeVoiceLine(id))
       );
@@ -1147,8 +1699,8 @@ export class AudioManager {
       const remaining = ALL_VOICE_IDS.filter(
         (id) => !PRIORITY_VOICE_IDS.includes(id)
       );
-      for (let i = 0; i < remaining.length; i += 2) {
-        const batch = remaining.slice(i, i + 2);
+      for (let i = 0; i < remaining.length; i += 3) {
+        const batch = remaining.slice(i, i + 3);
         await Promise.allSettled(batch.map((id) => this.fetchAndDecodeVoiceLine(id)));
       }
     })();
@@ -1482,18 +2034,82 @@ export class AudioManager {
     return tryWithElement(false);
   }
 
+  private async fetchDynamicGeminiBuffer(
+    characterId: VoiceCharacterId,
+    text: string,
+    signal?: AbortSignal
+  ): Promise<AudioBuffer | null> {
+    if (!this.useGeminiTtsForDynamic || !this.initialized || !this.ctx || this.ttsQuotaExhausted) {
+      return null;
+    }
+
+    const cleanText = sanitizeTextForTts(text).slice(0, 700);
+    if (!cleanText) return null;
+
+    const cacheKey = `gemini-tts:${characterId}:${cleanText}`;
+    const cached = this.voiceBufferCache.get(cacheKey);
+    if (cached) return cached;
+
+    try {
+      const res = await fetch('/api/audio/gemini-tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ characterId, text: cleanText }),
+        signal,
+      });
+      if (!res.ok) {
+        let errDetails = `HTTP ${res.status}`;
+        try {
+          const errJson = (await res.json()) as { error?: string; details?: string; status?: number };
+          errDetails = errJson.details || errJson.error || errDetails;
+        } catch {}
+        const up = errDetails.toUpperCase();
+        if (res.status === 429 || up.includes('429') || up.includes('RESOURCE_EXHAUSTED') || up.includes('QUOTA')) {
+          this.markQuotaExhausted(errDetails);
+          return null;
+        }
+        throw new Error(errDetails);
+      }
+      const ctype = (res.headers.get('content-type') || '').toLowerCase();
+      if (ctype.includes('text/html')) {
+        throw new Error('Unexpected HTML response from /api/audio/gemini-tts');
+      }
+      const arr = await res.arrayBuffer();
+      const check = this.isAudioPayloadValid(arr);
+      if (!check.valid) {
+        throw new Error(check.reason || 'Invalid audio bytes');
+      }
+      if (!this.ctx || signal?.aborted) return null;
+      const buf = await this.decodeAudioBufferCompat(this.ctx, arr);
+      this.voiceBufferCache.set(cacheKey, buf);
+      return buf;
+    } catch (err) {
+      if ((err as { name?: string })?.name !== 'AbortError') {
+        console.warn('[Earth Voyage Voice] Gemini TTS fallback unavailable:', err);
+      }
+      return null;
+    }
+  }
+
   /**
-   * Plays a fixed pre-recorded hosted MP3 voice line by ID (never uses Gemini TTS).
-   * Returns true if audio actually started playing, or false on mute / load failure.
+   * Loads/requests a fixed recorded voice line (falling back to live Gemini TTS if unrecorded)
+   * within timeoutMs (default 4000ms), returning a synchronous play() handle and audio duration
+   * so audio playback, typewriter reveal, and lip-sync can start at the exact same moment.
    */
-  public async playVoiceLine(
+  public async prepareVoiceLine(
     id: VoiceLineId | string,
-    callbacks?: VoicePlaybackCallbacks
-  ): Promise<boolean> {
+    timeoutMs = 4000
+  ): Promise<PreparedVoiceResult> {
+    const emptyResult: PreparedVoiceResult = {
+      ready: false,
+      durationSec: null,
+      play: () => false,
+    };
+
     const entry = this.voiceManifest[id];
     if (!entry) {
-      console.error(`[Earth Voyage Voice] Unknown voice manifest id: ${id}`);
-      return false;
+      console.warn(`[Earth Voyage Voice] Unknown voice manifest id: ${id}`);
+      return emptyResult;
     }
 
     const characterId = entry.character;
@@ -1501,41 +2117,10 @@ export class AudioManager {
     const reqId = this.voiceRequestIds[characterId];
     const url = this.getVoiceFileUrl(id);
 
-    await this.ensureAudioContextRunning(`playVoiceLine(${id})`, 250);
-    console.log(`[Earth Voyage Voice] playVoiceLine("${id}") requested -> url=${url}, ctx=${this.ctx?.state ?? 'not_started'}, muted=${this.muted}, master=${this.volumes.master}`);
-
-    if (!this.isVoiceBaseUrlConfigured()) {
-      this.upsertVoiceDiagnostic({
-        id,
-        character: characterId,
-        url,
-        requestedAt: new Date().toLocaleTimeString(),
-        httpStatus: 'Not fetched',
-        contentType: '—',
-        decodeResult: 'Error: VOICE_BASE_URL still contains "PASTE_BASE_URL_HERE"',
-        playbackMethod: 'none',
-        contextState: this.ctx?.state ?? 'not_started',
-        ok: false,
-      });
-      console.error(`[Earth Voyage Voice] Cannot play "${id}" because VOICE_BASE_URL is not configured. Exact URL: ${url}`);
-      return false;
-    }
+    await this.ensureAudioContextRunning(`prepareVoiceLine(${id})`, 400);
 
     if (!this.initialized || !this.ctx) {
-      this.upsertVoiceDiagnostic({
-        id,
-        character: characterId,
-        url,
-        requestedAt: new Date().toLocaleTimeString(),
-        httpStatus: 'Not fetched',
-        contentType: '—',
-        decodeResult: 'Error: AudioManager not initialized yet',
-        playbackMethod: 'none',
-        contextState: 'not_started',
-        ok: false,
-      });
-      console.error(`[Earth Voyage Voice] Cannot play "${id}" — AudioManager not initialized. Exact URL: ${url}`);
-      return false;
+      return emptyResult;
     }
 
     if (this.muted) {
@@ -1551,91 +2136,206 @@ export class AudioManager {
         contextState: this.ctx.state,
         ok: false,
       });
-      console.log(`[Earth Voyage Voice] Skipped "${id}" because audio is muted (${url})`);
-      return false;
+      return emptyResult;
     }
 
-    const buf = await this.fetchAndDecodeVoiceLine(id);
-    if (reqId !== this.voiceRequestIds[characterId] || this.muted) {
-      return false;
-    }
-
-    if (buf) {
-      const started = this.playDecodedVoiceBuffer3D(characterId, buf, reqId, callbacks);
-      const diag = this.voiceDiagnosticById.get(id);
-      if (diag) {
-        diag.contextState = this.ctx.state;
-        diag.playbackMethod = started ? '3D PositionalAudio -> masterGain' : 'failed to start 3D emitter';
-        this.emitDiagnostics();
-      }
-      return started;
-    }
-
-    const fallbackTarget = this.fallbackVoiceTargets.get(id);
-    if (fallbackTarget) {
-      return this.playHtmlAudioFallback(
+    // Fast synchronous cache hit (preloaded MP3/WAV or cached Gemini TTS fallback)
+    const cachedBuf = this.voiceBufferCache.get(id);
+    if (cachedBuf && this.ctx.state === 'running') {
+      this.upsertVoiceDiagnostic({
         id,
-        characterId,
-        fallbackTarget.url,
-        fallbackTarget.allowCorsRouting,
-        reqId,
-        callbacks
-      );
+        character: characterId,
+        url,
+        requestedAt: new Date().toLocaleTimeString(),
+        httpStatus: '200 (cached)',
+        contentType: this.voiceDiagnosticById.get(id)?.contentType || 'audio/wav',
+        decodeResult: `success (cached ${cachedBuf.duration.toFixed(2)}s)`,
+        playbackMethod: '3D PositionalAudio -> masterGain',
+        contextState: this.ctx.state,
+        ok: true,
+      });
+      return {
+        ready: true,
+        durationSec: cachedBuf.duration,
+        play: (callbacks?: VoicePlaybackCallbacks) =>
+          this.playDecodedVoiceBuffer3D(characterId, cachedBuf, reqId, callbacks),
+      };
     }
 
-    return false;
+    const abortCtrl = new AbortController();
+    let timedOut = false;
+    let timerId = 0;
+
+    const loadTask = (async (): Promise<PreparedVoiceResult> => {
+      let buf = await this.fetchAndDecodeVoiceLine(id, abortCtrl.signal);
+      if (timedOut || reqId !== this.voiceRequestIds[characterId] || this.muted || !this.ctx) {
+        return emptyResult;
+      }
+
+      if (!buf && this.useGeminiTtsForDynamic && !this.ttsQuotaExhausted) {
+        console.warn(`[Earth Voyage Voice] Using Gemini TTS fallback for fixed line "${id}".`);
+        buf = await this.fetchDynamicGeminiBuffer(characterId, entry.text, abortCtrl.signal);
+        if (buf) {
+          // Cache fallback result in memory under the line id too so replays are instant
+          this.voiceBufferCache.set(id, buf);
+          this.failedVoiceIds.delete(id);
+          const diag = this.voiceDiagnosticById.get(id);
+          if (diag) {
+            diag.decodeResult = `success (${buf.duration.toFixed(2)}s TTS fallback)`;
+            diag.playbackMethod = 'Live Gemini TTS -> 3D Audio';
+            diag.ok = true;
+            this.emitDiagnostics();
+          }
+        }
+      }
+
+      if (timedOut || !buf || reqId !== this.voiceRequestIds[characterId] || this.muted || !this.ctx) {
+        return emptyResult;
+      }
+
+      if (this.ctx.state !== 'running') {
+        await this.ensureAudioContextRunning(`pre-play(${id})`, 300);
+      }
+      if (timedOut || reqId !== this.voiceRequestIds[characterId] || this.muted || this.ctx.state !== 'running') {
+        return emptyResult;
+      }
+
+      const finalBuf = buf;
+      return {
+        ready: true,
+        durationSec: finalBuf.duration,
+        play: (callbacks?: VoicePlaybackCallbacks) => {
+          const started = this.playDecodedVoiceBuffer3D(characterId, finalBuf, reqId, callbacks);
+          const diag = this.voiceDiagnosticById.get(id);
+          if (diag && this.ctx) {
+            diag.contextState = this.ctx.state;
+            diag.playbackMethod = started ? '3D PositionalAudio -> masterGain' : 'failed to start 3D emitter';
+            this.emitDiagnostics();
+          }
+          return started;
+        },
+      };
+    })();
+
+    const timeoutTask = new Promise<PreparedVoiceResult>((resolve) => {
+      timerId = window.setTimeout(() => {
+        timedOut = true;
+        abortCtrl.abort();
+        console.warn(`[Earth Voyage Voice] Timed out loading voice "${id}" after ${timeoutMs}ms; continuing silently.`);
+        resolve({ ready: false, durationSec: null, timedOut: true, play: () => false });
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([loadTask, timeoutTask]);
+    } finally {
+      if (timerId) window.clearTimeout(timerId);
+    }
   }
 
   /**
-   * Plays Consultant's dynamic free-form Gemini AI reply via Gemini TTS (when enabled).
-   * Never used for fixed manifest lines.
+   * Requests dynamic Gemini TTS audio within timeoutMs (default 4000ms) so audio playback,
+   * typewriter reveal, and lip-sync can start at the exact same moment.
+   */
+  public async prepareDynamicGeminiVoice(
+    characterId: VoiceCharacterId,
+    text: string,
+    timeoutMs = 4000
+  ): Promise<PreparedVoiceResult> {
+    const emptyResult: PreparedVoiceResult = {
+      ready: false,
+      durationSec: null,
+      play: () => false,
+    };
+
+    this.stopCharacterVoice(characterId);
+    const reqId = this.voiceRequestIds[characterId];
+
+    if (!this.useGeminiTtsForDynamic || this.muted) {
+      return emptyResult;
+    }
+
+    const cleanText = sanitizeTextForTts(text).slice(0, 700);
+    if (!cleanText) return emptyResult;
+
+    await this.ensureAudioContextRunning('prepareDynamicGeminiVoice', 400);
+    if (!this.initialized || !this.ctx || this.muted) {
+      return emptyResult;
+    }
+
+    const cacheKey = `gemini-tts:${characterId}:${cleanText}`;
+    const cachedBuf = this.voiceBufferCache.get(cacheKey);
+    if (cachedBuf && this.ctx.state === 'running') {
+      return {
+        ready: true,
+        durationSec: cachedBuf.duration,
+        play: (callbacks?: VoicePlaybackCallbacks) =>
+          this.playDecodedVoiceBuffer3D(characterId, cachedBuf, reqId, callbacks),
+      };
+    }
+
+    const abortCtrl = new AbortController();
+    let timedOut = false;
+    let timerId = 0;
+
+    const loadTask = (async (): Promise<PreparedVoiceResult> => {
+      const buf = await this.fetchDynamicGeminiBuffer(characterId, cleanText, abortCtrl.signal);
+      if (timedOut || !buf || reqId !== this.voiceRequestIds[characterId] || this.muted || !this.ctx) {
+        return emptyResult;
+      }
+      if (this.ctx.state !== 'running') {
+        await this.ensureAudioContextRunning('pre-play-dynamic', 300);
+      }
+      if (timedOut || reqId !== this.voiceRequestIds[characterId] || this.muted || this.ctx.state !== 'running') {
+        return emptyResult;
+      }
+      return {
+        ready: true,
+        durationSec: buf.duration,
+        play: (callbacks?: VoicePlaybackCallbacks) =>
+          this.playDecodedVoiceBuffer3D(characterId, buf, reqId, callbacks),
+      };
+    })();
+
+    const timeoutTask = new Promise<PreparedVoiceResult>((resolve) => {
+      timerId = window.setTimeout(() => {
+        timedOut = true;
+        abortCtrl.abort();
+        console.warn(`[Earth Voyage Voice] Timed out waiting for dynamic TTS after ${timeoutMs}ms; continuing silently.`);
+        resolve({ ready: false, durationSec: null, timedOut: true, play: () => false });
+      }, timeoutMs);
+    });
+
+    try {
+      return await Promise.race([loadTask, timeoutTask]);
+    } finally {
+      if (timerId) window.clearTimeout(timerId);
+    }
+  }
+
+  /**
+   * Plays a fixed hosted/ZIP/local voice line by ID (with 4s timeout & silent fallback).
+   */
+  public async playVoiceLine(
+    id: VoiceLineId | string,
+    callbacks?: VoicePlaybackCallbacks
+  ): Promise<boolean> {
+    const prepared = await this.prepareVoiceLine(id, 4000);
+    if (!prepared.ready) return false;
+    return prepared.play(callbacks);
+  }
+
+  /**
+   * Plays Consultant's dynamic free-form Gemini AI reply via Gemini TTS (with 4s timeout & silent fallback).
    */
   public async playDynamicGeminiVoice(
     characterId: VoiceCharacterId,
     text: string,
     callbacks?: VoicePlaybackCallbacks
   ): Promise<boolean> {
-    this.stopCharacterVoice(characterId);
-    const reqId = this.voiceRequestIds[characterId];
-
-    await this.ensureAudioContextRunning('playDynamicGeminiVoice', 250);
-    if (!this.useGeminiTtsForDynamic || !this.initialized || this.muted || !this.ctx) {
-      return false;
-    }
-
-    const cleanText = (text || '')
-      .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/gu, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 700);
-    if (!cleanText) return false;
-
-    const cacheKey = `gemini-tts:${characterId}:${cleanText}`;
-    let buf = this.voiceBufferCache.get(cacheKey);
-    if (!buf) {
-      try {
-        const res = await fetch('/api/audio/gemini-tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ characterId, text: cleanText }),
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} from /api/audio/gemini-tts`);
-        }
-        const arr = await res.arrayBuffer();
-        if (reqId !== this.voiceRequestIds[characterId] || !this.ctx) return false;
-        buf = await this.decodeAudioBufferCompat(this.ctx, arr);
-        this.voiceBufferCache.set(cacheKey, buf);
-      } catch (err) {
-        console.error('[Earth Voyage Voice] Dynamic Gemini TTS failed:', err);
-        return false;
-      }
-    }
-
-    if (!buf || reqId !== this.voiceRequestIds[characterId] || this.muted) {
-      return false;
-    }
-    return this.playDecodedVoiceBuffer3D(characterId, buf, reqId, callbacks);
+    const prepared = await this.prepareDynamicGeminiVoice(characterId, text, 4000);
+    if (!prepared.ready) return false;
+    return prepared.play(callbacks);
   }
 
   public getVoiceLipSyncAmplitude(characterId: VoiceCharacterId): number {
@@ -1717,11 +2417,15 @@ export class AudioManager {
       const desiredDuck =
         mode === 'DIALOGUE' || mode === 'BOOKING'
           ? 0.52
-          : mode === 'PAUSED'
-            ? 0.32
-            : mode === 'JOURNAL'
-              ? 0.65
-              : 1.0;
+          : mode === 'CUTSCENE'
+            ? 0.44
+            : mode === 'FINALE'
+              ? 0.55
+              : mode === 'PAUSED'
+                ? 0.32
+                : mode === 'JOURNAL'
+                  ? 0.65
+                  : 1.0;
       this.currentMusicDuck += (desiredDuck - this.currentMusicDuck) * Math.min(1, dt * 5);
       if (this.musicGain) {
         this.musicGain.gain.setTargetAtTime(
@@ -2209,6 +2913,48 @@ export class AudioManager {
           }
         });
         return s;
+      })
+    );
+
+    let vanLp = 0;
+    this.buffers.set(
+      'van_drive',
+      this.makeBuffer(ctx, 3.0, (t) => {
+        const env = Math.sin(Math.PI * Math.min(1, t / 3.0));
+        const engine =
+          Math.sin(2 * Math.PI * (64 + t * 14) * t) * 0.18 +
+          Math.sin(2 * Math.PI * (128 + t * 28) * t) * 0.08;
+        const n = Math.random() * 2 - 1;
+        vanLp = vanLp * 0.9 + n * 0.1;
+        return (engine + vanLp * 0.22) * env;
+      })
+    );
+
+    let jetLp = 0;
+    this.buffers.set(
+      'plane_takeoff',
+      this.makeBuffer(ctx, 3.2, (t) => {
+        const p = Math.min(1, t / 3.2);
+        const env = Math.sin(Math.PI * p);
+        const n = Math.random() * 2 - 1;
+        jetLp = jetLp * (0.86 - p * 0.14) + n * (0.14 + p * 0.14);
+        const turbine = Math.sin(2 * Math.PI * (140 + p * 260) * t) * 0.14;
+        const shimmer = Math.sin(2 * Math.PI * 523.25 * t) * Math.exp(-t * 1.4) * 0.09;
+        return (jetLp * 0.42 + turbine + shimmer) * env;
+      })
+    );
+
+    let globeWhooshLp = 0;
+    this.buffers.set(
+      'globe_whoosh',
+      this.makeBuffer(ctx, 1.5, (t) => {
+        const env = Math.sin(Math.PI * Math.min(1, t / 1.5));
+        const n = Math.random() * 2 - 1;
+        globeWhooshLp = globeWhooshLp * 0.82 + n * 0.18;
+        const chime =
+          Math.sin(2 * Math.PI * 659.25 * t) * Math.exp(-t * 2.5) * 0.14 +
+          (t > 0.18 ? Math.sin(2 * Math.PI * 987.77 * (t - 0.18)) * Math.exp(-(t - 0.18) * 2.4) * 0.14 : 0);
+        return (globeWhooshLp * 0.24 + chime) * env;
       })
     );
 
